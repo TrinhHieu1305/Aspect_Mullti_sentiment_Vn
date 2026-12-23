@@ -1,0 +1,2 @@
+# Add to the baseline environment after setup_p40.sh; retain its torch/CUDA stack.
+py-vncorenlp==0.1.4

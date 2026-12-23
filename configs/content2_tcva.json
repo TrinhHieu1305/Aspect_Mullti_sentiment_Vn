@@ -1,0 +1,11 @@
+{
+  "TCVA_full": ["--aspect_attention"],
+  "TCVA_no_token_attention": [],
+  "TCVA_no_aspect_embedding": ["--aspect_attention", "--disable_aspect"],
+  "TCVA_fixed_fusion": ["--aspect_attention", "--disable_adaptive_fusion"],
+  "TCVA_no_reliability": ["--aspect_attention", "--disable_reliability"],
+  "TCVA_no_dropout": ["--aspect_attention", "--disable_modality_dropout"],
+  "TCVA_text_only": ["--aspect_attention", "--disable_image", "--disable_roi"],
+  "TCVA_image_only_support": ["--aspect_attention", "--disable_roi"],
+  "TCVA_roi_only_support": ["--aspect_attention", "--disable_image"]
+}

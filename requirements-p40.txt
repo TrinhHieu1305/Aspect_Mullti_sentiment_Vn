@@ -1,0 +1,4 @@
+-r requirements.txt
+-r requirements-phobert-resnet.txt
+torch==2.1.2+cu118
+torchvision==0.16.2+cu118

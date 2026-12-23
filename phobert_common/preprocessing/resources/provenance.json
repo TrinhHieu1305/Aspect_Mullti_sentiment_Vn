@@ -1,0 +1,10 @@
+{
+  "version": "rules-v1.0",
+  "source": "ztx2/APF_FCMF/baseline/original_fcmf/phobert_common",
+  "verification": "Resource SHA256 values match noise_subset metadata recorded in ztx1/training_fcmf.log.",
+  "resources": {
+    "teencode.json": "0f2af6434f473560a37c0524ad455eeeb64561ac5771c1e895d8a1dbd31fc33b",
+    "spelling.json": "00d94be3251eae76ed80370b0bf95a938bd24501efadf2bce93a91a39eb33e44"
+  },
+  "limits": "Records recovery provenance only; original dictionary authorship and design history were not verified."
+}

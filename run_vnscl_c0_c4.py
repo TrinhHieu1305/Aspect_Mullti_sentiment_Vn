@@ -52,7 +52,7 @@ def candidates(stage, parent):
     if stage == "C1":
         return [
             dict(parent, noise_normalization="rules_v3", normalization_profile=p)
-            for p in ("full", "conservative", "extended")
+            for p in ("full", "conservative", "extended", "robust_v2")
         ]
     if stage == "C2":
         return [
@@ -112,14 +112,14 @@ def eligible(row, reference):
 def choose(options, reference, evaluate):
     """First option is the stage's unchanged policy, including in fallback."""
 
-    def rank(cfg):
-        result = evaluate(cfg, (0,))
-        return eligible(result, seed_reference), result["score"], result["clean"]
+    baseline = evaluate(reference)
+    screening = [dict(config=c, metrics=evaluate(c)) for c in options]
 
-    seed_reference = evaluate(reference, (0,))
-    finalists = sorted(options, key=rank, reverse=True)[:2]
-    baseline = evaluate(reference, SEEDS)
-    confirmed = [dict(config=c, metrics=evaluate(c, SEEDS)) for c in finalists]
+    def rank(candidate):
+        result = candidate["metrics"]
+        return eligible(result, baseline), result["score"], result["clean"]
+
+    confirmed = sorted(screening, key=rank, reverse=True)[:2]
     valid = [r for r in confirmed if eligible(r["metrics"], baseline)]
     winner = (
         max(valid, key=lambda r: (r["metrics"]["score"], r["metrics"]["clean"])) if valid else None
@@ -130,8 +130,8 @@ def choose(options, reference, evaluate):
         fallback=not valid,
         reference=baseline,
         confirmed=confirmed,
-        screening=[dict(config=c, metrics=evaluate(c, (0,))) for c in options],
-        metrics=evaluate(selected, SEEDS),
+        screening=screening,
+        metrics=winner["metrics"] if winner else screening[0]["metrics"],
     )
 
 
@@ -167,7 +167,8 @@ def rule_errors(data_dir, baseline, candidate, profile):
 
 class Experiment:
     def __init__(self, args):
-        self.root = args.output_root.resolve()
+        self.seed = args.seed
+        self.root = args.output_root.resolve() / f"seed-{self.seed}" / "vnscl"
         self.data = args.data_dir.resolve()
         self.common = dict(
             data_dir=str(self.data),
@@ -198,9 +199,12 @@ class Experiment:
                 "phobert_common/preprocessing/vietnamese.py",
                 "phobert_common/preprocessing/normalization_v3.py",
                 "phobert_common/preprocessing/resources/rules_v3.json",
+                "phobert_common/preprocessing/restoration.py",
+                "phobert_common/preprocessing/resources/restoration_v2.json",
             )
         ]
         self.identity = dict(
+            seed=self.seed,
             common=self.common,
             metric=VERSION,
             code={p.name: file_hash(p) for p in sources},
@@ -239,7 +243,8 @@ class Experiment:
         print(split, run, flush=True)
         subprocess.run(command, check=True)
 
-    def train(self, cfg, seed):
+    def train(self, cfg):
+        seed = self.seed
         key = digest(cfg)[:16] + f"-seed-{seed}"
         if key in self.runs:
             return self.runs[key]
@@ -265,14 +270,14 @@ class Experiment:
         ):
             raise ValueError("Unexpected dev run")
         if cfg["noise_normalization"] != "off" and not cfg["linguistic_features"]:
-            rule_errors(self.data, self.train(BASE, seed)[0], run, cfg["normalization_profile"])
+            rule_errors(self.data, self.train(BASE)[0], run, cfg["normalization_profile"])
         entry = (run, report["summary"])
         self.runs[key] = entry
         save(parent / "manifest.json", dict(config=saved, dev=entry[1]))
         return entry
 
-    def evaluate(self, cfg, seeds):
-        return averages([self.train(cfg, s)[1] for s in seeds])
+    def evaluate(self, cfg):
+        return self.train(cfg)[1]
 
     def smoke(self):
         self.suite("dev")
@@ -293,7 +298,7 @@ class Experiment:
             consistency_weight=1.0,
             num_train_epochs=1,
         )
-        run, _ = self.train(cfg, 0)
+        run, _ = self.train(cfg)
         save(self.root / "smoke.json", dict(run=str(run), research_result=False))
 
     def select(self):
@@ -301,7 +306,7 @@ class Experiment:
         if path.exists():
             raise FileExistsError("Selection already locked")
         self.smoke()
-        self.evaluate(BASE, SEEDS)
+        self.evaluate(BASE)
         chosen = {"C0": BASE}
         parent = BASE
         for stage in ("C1", "C2", "C3_noise", "C3", "C4_js", "C4"):
@@ -313,17 +318,15 @@ class Experiment:
                 chosen[stage] = parent
         runs = {}
         for model, cfg in chosen.items():
-            runs[model] = []
-            for seed in SEEDS:
-                run, _ = self.train(cfg, seed)
-                runs[model].append(
-                    dict(
-                        seed=seed,
-                        run=str(run),
-                        config=cfg,
-                        checkpoint=file_hash(run / f"seed_{seed}_text_only_model.pth"),
-                    )
+            run, _ = self.train(cfg)
+            runs[model] = [
+                dict(
+                    seed=self.seed,
+                    run=str(run),
+                    config=cfg,
+                    checkpoint=file_hash(run / f"seed_{self.seed}_text_only_model.pth"),
                 )
+            ]
         lock = dict(experiment=self.identity, models=runs)
         save(path, dict(lock=lock, sha256=digest(lock)))
 
@@ -332,6 +335,9 @@ class Experiment:
         lock = document["lock"]
         if digest(lock) != document["sha256"] or lock["experiment"] != self.identity:
             raise ValueError("Selection lock mismatch")
+        for runs in lock["models"].values():
+            if [item["seed"] for item in runs] != [self.seed]:
+                raise ValueError("Locked seed mismatch")
         suite = self.suite("test")
         rows = []
         for model, runs in lock["models"].items():
@@ -350,23 +356,25 @@ class Experiment:
                 ):
                     raise ValueError("Test result mismatch")
                 rows.append(dict(model=model, seed=seed, **result["summary"]))
-        summarize(self.root, rows)
+        summarize(self.root, rows, (self.seed,))
 
 
-def summarize(root, rows):
+def summarize(root, rows, seeds):
     metrics = [k for k in rows[0] if k not in ("model", "seed")]
     summary = []
     previous = None
     for i in range(5):
         name = f"C{i}"
         group = [r for r in rows if r["model"] == name]
-        if [r["seed"] for r in group] != list(SEEDS):
+        if [r["seed"] for r in group] != list(seeds):
             raise ValueError("Missing or duplicate seed")
         avg = averages([{k: r[k] for k in metrics} for r in group])
         row = dict(model=name)
         for k in metrics:
             row[k + "_mean"] = avg[k]
-            row[k + "_std"] = stdev(r[k] for r in group) if avg[k] is not None else None
+            row[k + "_std"] = (
+                stdev(r[k] for r in group) if len(group) > 1 and avg[k] is not None else None
+            )
             row[k + "_delta"] = (
                 avg[k] - previous[k]
                 if previous and avg[k] is not None and previous[k] is not None
@@ -398,6 +406,7 @@ def main():
     for key in ("data_dir", "model", "vncorenlp", "output_root"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--stage", choices=["smoke", "select", "test", "all"], default="all")
+    parser.add_argument("--seed", type=int, choices=SEEDS, required=True)
     args = parser.parse_args()
     exp = Experiment(args)
     from research_preflight import preflight

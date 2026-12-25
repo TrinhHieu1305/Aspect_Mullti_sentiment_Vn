@@ -153,17 +153,16 @@ def score_suite(root, directory, data_dir, split, predict, epoch, label):
     for a in ASPECTS:
         summary[f"clean_{a}"] = clean["aspects"][a][2]
         summary[f"noisy_{a}"] = mean(r["aspects"][a][2] for r in results.values())
-    save(
-        root / f"{split}_suite.json",
-        dict(
-            split=split,
-            epoch=epoch,
-            checkpoint_selection="best_clean_dev",
-            label_field=label,
-            metric_protocol=VERSION,
-            source_sha256=file_hash(source),
-            summary=summary,
-            clean=clean,
-            cases=results,
-        ),
+    report = dict(
+        split=split,
+        epoch=epoch,
+        checkpoint_selection="best_clean_dev",
+        label_field=label,
+        metric_protocol=VERSION,
+        source_sha256=file_hash(source),
+        summary=summary,
+        clean=clean,
+        cases=results,
     )
+    save(root / f"{split}_suite.json", report)
+    return report

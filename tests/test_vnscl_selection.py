@@ -39,7 +39,7 @@ class Selection(unittest.TestCase):
 
     def test_candidates_and_fallback(self):
         cfg = BASE
-        for name, n in zip(("C1", "C2", "C3_noise", "C3", "C4_js", "C4"), (3, 5, 5, 3, 4, 2)):
+        for name, n in zip(("C1", "C2", "C3_noise", "C3", "C4_js", "C4"), (4, 5, 5, 3, 4, 2)):
             options = candidates(name, cfg)
             self.assertEqual(len(options), n)
             cfg = options[-1]
@@ -47,7 +47,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(cfg["clean_ce_weight"], 0.7)
         self.assertEqual(BASE["noise_normalization"], "off")
 
-        def mock(k, seeds):
+        def mock(k):
             return dict(clean=k, score=k, flip=0.0, missing=0.003 * k)
 
         result = choose([1, 2, 3], 0, mock)
@@ -70,13 +70,14 @@ class Selection(unittest.TestCase):
     def test_full_selection_without_test_and_locked_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
-            root = data / "out"
-            args = SimpleNamespace(output_root=root, model=data, vncorenlp=data, data_dir=data)
+            root = data / "out" / "seed-2" / "vnscl"
+            args = SimpleNamespace(output_root=data / "out", seed=2, model=data, vncorenlp=data, data_dir=data)
             for split in ("train", "dev"):
                 save(data / f"{split}.json", [dict(comment="phòng tốt", text_label=[])])
             exp = Experiment(args)
 
             def execute(cfg, seed, run, split, suite):
+                self.assertEqual(seed, 2)
                 if split == "dev":
                     self.assertFalse((data / "test.json").exists())
                     save(run / "run_config.json", dict(cfg, seed=seed, dev_only=True))
@@ -108,12 +109,14 @@ class Selection(unittest.TestCase):
                 with patch.object(exp, "suite", return_value=root):
                     exp.test()
                     with (root / "seeds.csv").open() as f:
-                        self.assertEqual(len(list(csv.DictReader(f))), 15)
-                    with (root / "summary.csv").open() as f:
                         self.assertEqual(len(list(csv.DictReader(f))), 5)
+                    with (root / "summary.csv").open() as f:
+                        summary = list(csv.DictReader(f))
+                        self.assertEqual(len(summary), 5)
+                        self.assertTrue(all(r["clean_std"] == "" for r in summary))
                     doc = read(root / "locked.json")
                     item = doc["lock"]["models"]["C0"][0]
-                    verify_selection(root / "locked.json", Path(item["run"]), 0, item["config"])
+                    verify_selection(root / "locked.json", Path(item["run"]), 2, item["config"])
                     with self.assertRaises(ValueError):
                         verify_selection(root / "locked.json", Path(item["run"]), 1, item["config"])
                     self.assertFalse(read(root / "comparison.json")["clean_above_c0"])

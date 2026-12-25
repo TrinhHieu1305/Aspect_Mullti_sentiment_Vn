@@ -186,3 +186,22 @@ CUDA_VISIBLE_DEVICES=0 python scripts/verify_VN_SCL.py --require-cuda
 Chạy trên máy không GPU vẫn kiểm tra CPU FP32 và ghi rõ CUDA FP16 chưa được
 kiểm chứng. Các bảng DEV/TEST của verifier dùng dữ liệu/model nhỏ trong test,
 không phải F1 của một lượt train pretrained ViMACSA. Không cần cài lại Torch/CUDA.
+
+## Chuẩn hóa `robust_v2` (ứng viên thứ tư của C1)
+
+Các profile `full`, `conservative`, `extended` chỉ thay những từ có trong danh
+sách cố định. `robust_v2` thêm bộ khôi phục theo ngữ cảnh trong
+`phobert_common/preprocessing/restoration.py`:
+
+- Mất dấu: chọn từ có dấu theo tần suất từ và cặp từ, chỉ đếm trên train.
+- Lỗi gõ: sửa hai chữ liền nhau bị đảo. Sửa một chữ thiếu, thừa hoặc sai chỉ khi
+  từ có ký tự tiếng Việt nhưng không phải âm tiết hợp lệ (`phònv`, `khôbg`).
+- Teencode: thêm `đc`, `wf`, `cf`, `rs`, `gđ` và các viết tắt có ngữ cảnh.
+
+Từ chỉ được sửa khi xác suất đạt 0,9, hoặc 0,97 nếu có cách đọc mang cảm xúc hay
+phủ định. Runner so sánh bốn profile trên dev rồi mới chọn; `robust_v2` không
+mặc nhiên được chọn. Sau khi đổi train, chạy `python scripts/build_restoration.py`.
+
+Giới hạn: bộ này sửa đúng kiểu nhiễu của benchmark tổng hợp, chưa đo trên tập lỗi tự
+nhiên có nhãn. Trên dev gốc vẫn có từ đúng bị sửa sai, ví dụ `đèn ngay đầu giường`
+thành `ngày`. Thiếu chữ làm từ thành một âm tiết khác thường không sửa được.

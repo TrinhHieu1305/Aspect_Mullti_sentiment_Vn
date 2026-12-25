@@ -9,19 +9,31 @@ Kích hoạt môi trường P40 trên server, chuẩn bị Java, PhoBERT, VnCore
 ảnh và trọng số ResNet152. Từ thư mục gốc đã có train/dev/test và roi_data.csv, chạy
 
 ```bash
-source java_env.sh
-configure_research_java
-python run_balanced_research.py \
-  --data_dir "$PWD" --image_dir "$PWD/image/image" \
-  --model "$PWD/phobert-base-v2" --vncorenlp "$PWD/VnCoreNLP-master" \
-  --output_root "$PWD/output/VN_SCL_TCVA_balanced"
+bash train_content1.sh 0
+bash train_content2.sh 0
+bash train_content1.sh 1
+bash train_content2.sh 1
+bash train_content1.sh 2
+bash train_content2.sh 2
+bash summarize.sh
 ```
 
-Chọn thư mục output mới. Mặc định chạy lần lượt hai nội dung với seed 0, 1, 2.
-Có thể thêm `--stage vnscl` để chạy riêng Nội dung 1, sau đó `--stage tcva`
-với cùng đường dẫn. Dùng `--stage summarize` khi đã có đủ kết quả.
-Khi chạy lại, chương trình kiểm tra khóa C4 và dùng lại seed TCVA đã hoàn tất.
-Nếu TCVA dừng giữa một seed, hãy lưu riêng thư mục seed dở trước khi chạy lại.
+Chạy từng dòng riêng. Mỗi lệnh train yêu cầu đúng một seed (0, 1 hoặc 2).
+Có thể bắt đầu từ bất kỳ seed nào. VN_SCL thử nhiều cấu hình C0–C4 và chọn trên
+dev riêng cho seed đó. TCVA cần C4 cùng seed. Khi chạy lại, chương trình kiểm
+tra khóa C4 và dùng lại kết quả đã hoàn tất. Nếu TCVA dừng giữa chừng, lưu riêng
+thư mục TCVA_full dở trước khi chạy lại.
+
+Các script tự cấu hình Java. Có thể đặt `PYTHON`, `DATA_DIR`, `IMAGE_DIR`,
+`PHOBERT_DIR`, `VNCORENLP_DIR` và `OUTPUT_DIR` trước khi chạy. Mặc định kết quả
+nằm trong `output/VN_SCL_TCVA_balanced/seed-N/`. Cả hai runner Python nhận
+`--output_root` là thư mục **cha** của seed và yêu cầu `--seed N` khi train.
+`run_balanced_research.py --stage all` chạy hai nội dung cho cùng một seed.
+
+Từng seed có báo cáo riêng với cột độ lệch chuẩn để trống. Sau khi đủ cả hai
+nội dung của 3 seed, `bash summarize.sh` chỉ đọc kết quả và ghi báo cáo tổng
+hợp trong `summary/`. Xem `summary/selected_configs.json` để biết cấu hình
+C0–C4 từng seed. Độ lệch chuẩn phản ánh cả khác biệt do chọn cấu hình trên dev.
 
 - [VN_SCL](docs/VN_SCL_IMPLEMENTATION.md) dùng `text_label`. C0–C2 dùng CE,
   C3–C4 dùng Weighted CE. Xem `vnscl/summary.csv` để đọc F1 sạch, F1 nhiễu,

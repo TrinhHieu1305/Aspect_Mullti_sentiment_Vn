@@ -52,39 +52,36 @@ class BalancedTests(unittest.TestCase):
                         cmd.index("--output_root" if "--output_root" in cmd else "--output_dir") + 1
                     ]
                 )
-                dst.mkdir(parents=True)
+                seed = int(cmd[cmd.index("--seed") + 1])
                 if "--output_root" in cmd:
-                    exp = dict(metric=VERSION, data=dict(train=sha, dev=sha))
+                    dst = dst / f"seed-{seed}" / "vnscl"
+                    dst.mkdir(parents=True)
+                    exp = dict(seed=seed, metric=VERSION, data=dict(train=sha, dev=sha))
                     save(dst / "experiment.json", exp)
                     lock = dict(experiment=exp, models={})
                     for stage in range(5):
-                        runs = []
-                        for seed in range(3):
-                            run = dst / f"C{stage}-{seed}"
-                            run.mkdir()
-                            save(
-                                run / "test_suite.json",
-                                dict(record, label_field="text_label", clean=record),
-                            )
-                            checkpoint = run / f"seed_{seed}_text_only_model.pth"
-                            checkpoint.write_bytes(bytes([seed]))
-                            loss = "weighted_ce" if stage >= 3 else "ce"
-                            runs.append(
-                                dict(
-                                    seed=seed,
-                                    run=str(run),
-                                    checkpoint=file_hash(checkpoint),
-                                    config=dict(sentiment_loss=loss),
-                                )
-                            )
-                        lock["models"][f"C{stage}"] = runs
+                        run = dst / f"C{stage}-{seed}"
+                        run.mkdir()
+                        save(
+                            run / "test_suite.json",
+                            dict(record, label_field="text_label", clean=record,
+                                 summary=dict(clean=0.25, noisy=0.2, drop=0.05, missing=0, flip=0)),
+                        )
+                        checkpoint = run / f"seed_{seed}_text_only_model.pth"
+                        checkpoint.write_bytes(bytes([seed]))
+                        loss = "weighted_ce" if stage >= 3 else "ce"
+                        lock["models"][f"C{stage}"] = [
+                            dict(seed=seed, run=str(run), checkpoint=file_hash(checkpoint),
+                                 config=dict(sentiment_loss=loss))
+                        ]
                     save(dst / "locked.json", dict(lock=lock, sha256=digest(lock)))
                     return
                 self.assertTrue(cmd[1].endswith("run_TCVA.py"))
-                self.assertEqual(dst.parent.name, "TCVA_full")
+                self.assertEqual(dst.name, "TCVA_full")
                 for flag in ("--stress", "--support", "--disable_image", "--disable_roi"):
                     self.assertNotIn(flag, cmd)
-                seed = int(cmd[cmd.index("--seed") + 1])
+                self.assertEqual(dst.parent.name, f"seed-{seed}")
+                dst.mkdir(parents=True)
                 item = runner.locked_c4(Path(cmd[cmd.index("--c4_lock") + 1]), seed)[1]
                 save(
                     dst / "text_transfer.json",
@@ -131,11 +128,39 @@ class BalancedTests(unittest.TestCase):
                 patch.object(runner, "preflight", return_value=dict(errors=[])),
                 patch.object(runner.subprocess, "run", side_effect=execute) as launch,
             ):
-                runner.main()
-                self.assertEqual(launch.call_count, 4)
+                with self.assertRaises(SystemExit):
+                    runner.main()
+                with patch("sys.argv", argv + ["--stage", "tcva", "--seed", "2"]):
+                    with self.assertRaises(FileNotFoundError):
+                        runner.main()
+                launch.assert_not_called()
+                for index, seed in enumerate((2, 0, 1)):
+                    with patch("sys.argv", argv + ["--seed", str(seed)]):
+                        runner.main()
+                    self.assertEqual(launch.call_count, 2 * (index + 1))
+                    for call in launch.call_args_list[-2:]:
+                        cmd = call.args[0]
+                        self.assertEqual(cmd[cmd.index("--seed") + 1], str(seed))
+                    run = out / f"seed-{seed}"
+                    with (run / "TCVA_full" / "clean_metrics.csv").open() as stream:
+                        row = next(csv.DictReader(stream))
+                    self.assertEqual(row["f1_std"], "")
+                    self.assertAlmostEqual(float(row[f"f1_seed_{seed}"]), 0.1 * seed)
+                    if index == 0:
+                        self.assertFalse((out / "seed-0").exists())
+                        with patch("sys.argv", argv + ["--stage", "summarize"]):
+                            with self.assertRaises(FileNotFoundError):
+                                runner.main()
+                        self.assertFalse((out / "summary").exists())
+                with patch("sys.argv", argv + ["--stage", "tcva", "--seed", "2"]):
+                    runner.main()
                 argv.extend(["--stage", "summarize"])
                 runner.main()
-                self.assertEqual(launch.call_count, 4)
+                self.assertEqual(launch.call_count, 6)
+                with self.assertRaises(ValueError):
+                    runner.validate_selection(out / "seed-0", root, 1)
+            out = out / "summary"
+            self.assertEqual(set(read(out / "selected_configs.json")), {"0", "1", "2"})
             for subdir, label, count in (
                 ("vnscl", "text_label", 175),
                 ("TCVA_full", "text_img_label", 35),
@@ -198,6 +223,11 @@ class BalancedTests(unittest.TestCase):
         self.assertEqual(BASE["sentiment_loss"], "ce")
 
     def test_locked_transfer_train_and_reload(self):
+        for seed in (0, 1, 2):
+            with self.subTest(seed=seed):
+                self._train_and_reload(seed)
+
+    def _train_and_reload(self, seed):
         import run_text_only as text
         import run_TCVA as tcva
 
@@ -250,8 +280,8 @@ class BalancedTests(unittest.TestCase):
             args = SimpleNamespace(
                 output_root=root, model=root, vncorenlp=root, image_dir=root, data_dir=root
             )
-            source = root / "vnscl" / "run"
-            target = root / "TCVA_full" / "seed-0"
+            source = root / f"seed-{seed}" / "vnscl" / "run"
+            target = root / f"seed-{seed}" / "TCVA_full"
             Image.new("RGB", (24, 24), "red").save(root / "photo.png")
             (root / "roi_data.csv").write_text("file_name,x1,x2,y1,y2\nphoto,1,15,1,15\n")
             rows = [
@@ -292,6 +322,7 @@ class BalancedTests(unittest.TestCase):
                 "--no_cuda",
                 "--do_train",
                 "--dev_only",
+                "--seed", str(seed),
                 "--data_dir",
                 folder,
                 "--output_dir",
@@ -312,12 +343,14 @@ class BalancedTests(unittest.TestCase):
                 ),
             ):
                 text.main()
-            path = source / "seed_0_text_only_model.pth"
+            self.assertFalse((source / "test_results.json").exists())
+            self.assertNotIn("TEST", (source / "train.log").read_text(encoding="utf-8"))
+            path = source / f"seed_{seed}_text_only_model.pth"
             ckpt = torch.load(path, map_location="cpu", weights_only=True)
             self.assertEqual(
                 ckpt["training_config"]["sentiment_objective"]["train_counts"][2], [1, 1, 0, 0]
             )
-            item = dict(seed=0, config=cfg, checkpoint=file_hash(path), run=str(source))
+            item = dict(seed=seed, config=cfg, checkpoint=file_hash(path), run=str(source))
             fingerprints = ckpt["data_fingerprints"]
             lock = dict(models=dict(C4=[item]), experiment=dict(data=fingerprints, metric=VERSION))
             lockfile = source.parent / "locked.json"
@@ -332,10 +365,10 @@ class BalancedTests(unittest.TestCase):
                 expected_data_fingerprints=dict(fingerprints, test="unused"),
                 cross_label_transfer=True,
                 c4_lock=lockfile,
-                expected_seed=0,
+                expected_seed=seed,
             )
             for invalid in [
-                dict(expected_seed=1),
+                dict(expected_seed=(seed + 1) % 3),
                 dict(c4_lock=None),
                 dict(expected_data_fingerprints=dict(fingerprints, dev="wrong")),
             ]:
@@ -350,7 +383,7 @@ class BalancedTests(unittest.TestCase):
                 if not key.startswith("classifier."):
                     torch.testing.assert_close(model.state_dict()[key], value)
 
-            command = tcva_command(args, 0)[1:]
+            command = tcva_command(args, seed)[1:]
             self.assertEqual(command[command.index("--epochs") + 1], "8")
             command[command.index("--epochs") + 1] = "1"
             command.extend(["--no_cuda", "--num_imgs", "1", "--num_rois", "1"])
@@ -375,6 +408,21 @@ class BalancedTests(unittest.TestCase):
             for name in ("dev_predictions.json", "evaluation-full-none-predictions.json"):
                 self.assertEqual([r["truth"]["Room"] for r in read(target / name)], [3, 3])
             result = read(target / "evaluation-full-none.json")
+            self.assertEqual(read(target / "test_results.json")["f_score"], result["f_score"])
+            for folder in (source, target):
+                log = (folder / "train.log").read_text(encoding="utf-8")
+                dev = read(folder / "dev_results.jsonl")
+                self.assertEqual(dev["best_epoch"], 0)
+                self.assertIn(f"Best dev F1 = {dev['f_score']:.6f}", log)
+                self.assertNotIn(b"\r", (folder / "train.log").read_bytes())
+                aspects = ["Location", "Facilities", "Service", "Public_area", "Room", "Food"]
+                offsets = [log.index("\n" + name + " ") for name in aspects]
+                self.assertEqual(offsets, sorted(offsets))
+                with (folder / "epoch_metrics.csv").open(encoding="utf-8") as stream:
+                    row = next(csv.DictReader(stream))
+                for key in ("train_loss", "eval_loss", "precision_score", "recall_score", "f_score"):
+                    self.assertEqual(float(row[key]), dev[key])
+                    self.assertIn(f"{dev[key]:.6f}", log)
             self.assertEqual(result["label_field"], "text_img_label")
             output = root / "metrics.csv"
             write_metrics(output, {"TCVA_full": dict.fromkeys(range(3), result)}, "text_img_label")

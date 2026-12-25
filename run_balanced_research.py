@@ -12,12 +12,12 @@ from baseline_data import ASPECTS, POLARITIES
 from phobert_common.config import file_hash
 from research_preflight import preflight
 from research_protocol import VERSION
-from run_vnscl_c0_c4 import ROOT, SEEDS
+from run_vnscl_c0_c4 import ROOT, SEEDS, summarize
 from vnscl_metrics import locked_c4, read, read_selection, save
 
 
 def tcva_command(args, seed):
-    root = args.output_root
+    root = args.output_root / f"seed-{seed}"
     return [
         sys.executable,
         str(ROOT / "run_TCVA.py"),
@@ -32,7 +32,7 @@ def tcva_command(args, seed):
         "--c4_lock",
         str(root / "vnscl" / "locked.json"),
         "--output_dir",
-        str(root / "TCVA_full" / f"seed-{seed}"),
+        str(root / "TCVA_full"),
         "--text_cache_dir",
         str(root / "tcva_cache"),
         "--seed",
@@ -66,29 +66,44 @@ def metric_rows(record):
         yield "all", name, [mean(column) for column in zip(*values)]
 
 
-def write_metrics(output, models, label):
+def write_metrics(output, models, label, seeds=SEEDS):
     rows = []
     for model, records in models.items():
-        if set(records) != set(SEEDS):
+        if set(records) != set(seeds):
             raise ValueError(f"Missing seeds for {model}")
         grouped = {}
-        for seed in SEEDS:
+        for seed in seeds:
             for aspect, sentiment, scores in metric_rows(records[seed]):
                 grouped.setdefault((aspect, sentiment), []).append(scores)
         for (aspect, sentiment), scores in grouped.items():
             row = dict(model=model, label_field=label, aspect=aspect, sentiment=sentiment)
             for key, values in zip(("precision", "recall", "f1"), zip(*scores)):
-                row.update({f"{key}_seed_{s}": v for s, v in zip(SEEDS, values)})
+                row.update({f"{key}_seed_{s}": v for s, v in zip(seeds, values)})
                 row[key + "_mean"] = mean(values)
-                row[key + "_std"] = stdev(values)
+                row[key + "_std"] = stdev(values) if len(values) > 1 else None
             rows.append(row)
     with output.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
+    from results_reporting import log_message
+    title = f"seed {seeds[0]}" if len(seeds) == 1 else "Mean ± Std (seeds 0, 1, 2)"
+    lines = [f"{label} | {title}",
+             f"{'Model':<14} {'Precision':<22} {'Recall':<22} F1-score"]
+    for row in rows:
+        if row["aspect"] == row["sentiment"] == "all":
+            values = []
+            for key in ("precision", "recall", "f1"):
+                value = f"{row[key + '_mean']:.6f}"
+                if len(seeds) > 1:
+                    value += f" ± {row[key + '_std']:.6f}"
+                values.append(f"{value:<19}")
+            lines.append(f"{row['model']:<14} " + "   ".join(values))
+    log_message(output.parent, "\n".join(lines))
 
 
-def text_results(root, test_hash, lock):
+def text_results(test_hash, lock):
+    rows = []
     models = {}
     for name in ("C0", "C1", "C2", "C3", "C4"):
         records = {}
@@ -106,12 +121,13 @@ def text_results(root, test_hash, lock):
             ):
                 raise ValueError(f"Unexpected VN_SCL report or loss for {name}, seed {seed}")
             records[seed] = report["clean"]
+            rows.append(dict(model=name, seed=seed, **report["summary"]))
         models[name] = records
-    write_metrics(root / "clean_metrics.csv", models, "text_label")
+    return models, rows
 
 
 def tcva_result(root, seed, test_hash):
-    run = root / "TCVA_full" / f"seed-{seed}"
+    run = root / "TCVA_full"
     cfg = read(run / "run_config.json")
     source = read(run / "text_transfer.json")
     report = read(run / "evaluation-full-none.json")
@@ -149,15 +165,65 @@ def tcva_result(root, seed, test_hash):
     return report
 
 
+def validate_selection(root, data, seed):
+    path = root / "vnscl" / "locked.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}. Run bash train_content1.sh {seed} first")
+    lock = read_selection(path)
+    experiment = lock["experiment"]
+    if experiment.get("seed") != seed or any(
+        [item["seed"] for item in runs] != [seed] for runs in lock["models"].values()
+    ):
+        raise ValueError(f"Expected only seed {seed} in {path}")
+    if experiment["metric"] != VERSION or experiment["data"] != {
+        k: file_hash(data / f"{k}.json") for k in ("train", "dev")
+    }:
+        raise ValueError("VN_SCL selection does not match current train/dev splits or metric")
+    checkpoint, item, _ = locked_c4(path, seed)
+    if not checkpoint.is_file() or file_hash(checkpoint) != item["checkpoint"]:
+        raise ValueError(f"Missing or changed C4 checkpoint for seed {seed}: {checkpoint}")
+    return lock
+
+
+def aggregate(args):
+    test_hash = file_hash(args.data_dir / "test.json")
+    models, configs, records, rows = {}, {}, {}, []
+    for seed in SEEDS:
+        root = args.output_root / f"seed-{seed}"
+        lock = validate_selection(root, args.data_dir, seed)
+        selected, summaries = text_results(test_hash, lock)
+        rows.extend(summaries)
+        configs[str(seed)] = {name: runs[0]["config"] for name, runs in lock["models"].items()}
+        for name, results in selected.items():
+            models.setdefault(name, {}).update(results)
+        records[seed] = tcva_result(root, seed, test_hash)
+
+    output = args.output_root / "summary"
+    for name in ("vnscl", "TCVA_full"):
+        (output / name).mkdir(parents=True, exist_ok=True)
+    save(output / "selected_configs.json", configs)
+    summarize(output / "vnscl", rows, SEEDS)
+    write_metrics(output / "vnscl" / "clean_metrics.csv", models, "text_label")
+    write_metrics(output / "TCVA_full" / "clean_metrics.csv", {"TCVA_full": records}, "text_img_label")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("data_dir", "image_dir", "model", "vncorenlp", "output_root"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--stage", choices=("all", "vnscl", "tcva", "summarize"), default="all")
+    parser.add_argument("--seed", type=int, choices=SEEDS)
     args = parser.parse_args()
-    root = args.output_root.resolve()
-    if root.exists() and any(root.iterdir()) and not (root / "vnscl" / "experiment.json").is_file():
-        parser.error("Use a new output directory or a previous balanced run")
+    args.output_root = args.output_root.resolve()
+    if args.stage == "summarize":
+        if args.seed is not None:
+            parser.error("summarize reads all three seeds, omit --seed")
+        aggregate(args)
+        return
+    if args.seed is None:
+        parser.error("--seed is required for training (0, 1 or 2)")
+    seed = args.seed
+    root = args.output_root / f"seed-{seed}"
     text = root / "vnscl"
     os.environ.setdefault("TORCH_HOME", str(ROOT / "pretrained" / "torch"))
     if args.stage in ("all", "vnscl"):
@@ -165,43 +231,31 @@ def main():
             [
                 sys.executable,
                 str(ROOT / "run_vnscl_c0_c4.py"),
-                "--data_dir",
-                str(args.data_dir),
-                "--model",
-                str(args.model),
-                "--vncorenlp",
-                str(args.vncorenlp),
-                "--output_root",
-                str(text),
+                "--data_dir", str(args.data_dir),
+                "--model", str(args.model),
+                "--vncorenlp", str(args.vncorenlp),
+                "--output_root", str(args.output_root),
+                "--seed", str(seed),
             ],
             check=True,
         )
+    lock = validate_selection(root, args.data_dir, seed)
     test_hash = file_hash(args.data_dir / "test.json")
-    lock = read_selection(text / "locked.json")
-    experiment = lock["experiment"]
-    if experiment["metric"] != VERSION or experiment["data"] != {
-        k: file_hash(args.data_dir / f"{k}.json") for k in ("train", "dev")
-    }:
-        raise ValueError("VN_SCL selection does not match current train/dev splits or metric")
-    text_results(text, test_hash, lock)
+    models, _ = text_results(test_hash, lock)
+    write_metrics(text / "clean_metrics.csv", models, "text_label", (seed,))
     if args.stage == "vnscl":
         return
-    if args.stage != "summarize":
+    run = root / "TCVA_full"
+    if not (run / "evaluation-full-none.json").exists():
         checks = preflight(
             args.data_dir, args.image_dir, args.model, args.vncorenlp, label_field="text_img_label"
         )
         save(root / "tcva_preflight.json", checks)
         if checks["errors"]:
             raise SystemExit(" | ".join(checks["errors"]))
-    records = {}
-    for seed in SEEDS:
-        run = root / "TCVA_full" / f"seed-{seed}"
-        if args.stage != "summarize" and not (run / "evaluation-full-none.json").exists():
-            subprocess.run(tcva_command(args, seed), check=True)
-        records[seed] = tcva_result(root, seed, test_hash)
-    write_metrics(
-        root / "TCVA_full" / "clean_metrics.csv", {"TCVA_full": records}, "text_img_label"
-    )
+        subprocess.run(tcva_command(args, seed), check=True)
+    record = tcva_result(root, seed, test_hash)
+    write_metrics(run / "clean_metrics.csv", {"TCVA_full": {seed: record}}, "text_img_label", (seed,))
 
 
 if __name__ == "__main__":

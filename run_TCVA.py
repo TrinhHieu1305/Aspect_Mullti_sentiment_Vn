@@ -22,7 +22,7 @@ from fcmf_text import build_phobert_text, save_text_bundle
 from phobert_common.config import file_hash
 from phobert_resnet_runtime import features
 from research_reporting import metric_record
-from results_reporting import save_result
+from results_reporting import BatchProgress, log_message, render_result, save_result
 from training_steps import (
     optimizer_steps_per_epoch,
     accumulation_sample_weight,
@@ -108,7 +108,7 @@ def encode_batch(batch, cnns, device):
     return encoded
 
 
-def evaluate(model, loader, cnns, device, stress="none"):
+def evaluate(model, loader, cnns, device, stress="none", *, title="EVAL", root=None):
     model.eval()
     truth, predictions = ({a: [] for a in ASPECTS} for _ in range(2))
     rows, loss_sum, count = [], 0.0, 0
@@ -117,7 +117,9 @@ def evaluate(model, loader, cnns, device, stress="none"):
         torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter()
     with torch.no_grad():
-        for batch in loader:
+        progress = BatchProgress(loader, title, root)
+        for batch in progress:
+            previous_loss = loss_sum
             encoded = encode_batch(batch, cnns, device)
             if stress == "zero":
                 encoded[0] = torch.zeros_like(encoded[0])
@@ -168,6 +170,7 @@ def evaluate(model, loader, cnns, device, stress="none"):
                                 diagnostics["relevance_logits"][i].sigmoid().cpu().tolist()
                             )
             rows.extend(batch_rows)
+            progress.update_loss((loss_sum - previous_loss) / b)
             count += b
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -454,6 +457,8 @@ def main():
             raise ValueError("CNN checkpoint fingerprint mismatch")
         contract["cnn_sha256"] = saved_contract["cnn_sha256"]
     checkpoint_path = root / "best_model.pth"
+    log_message(root, f"TCVA {args.variant} | seed {args.seed} | {args.label_field} | "
+                      f"Text checkpoint = {args.text_checkpoint or 'none'}")
     if not evaluating:
         save_text_bundle(root, tokenizer, contract, args)
         write_json(root / "data_audit.json", data_audit)
@@ -479,6 +484,7 @@ def main():
         steps = optimizer_steps_per_epoch(len(train), args.accumulation) * args.epochs
         scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * steps), steps)
         best = -1.0
+        best_epoch = None
         for epoch in range(args.epochs):
             model.train()
             optimizer.zero_grad(set_to_none=True)
@@ -489,7 +495,9 @@ def main():
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
             started = time.perf_counter()
-            for step, batch in enumerate(train):
+            progress = BatchProgress(train, f"TRAIN epoch {epoch} of {args.epochs} (zero-based)", root)
+            for step, batch in enumerate(progress):
+                previous_loss = total
                 encoded = encode_batch(batch, cnns, device)
                 weight, update = accumulation_sample_weight(
                     step,
@@ -526,6 +534,7 @@ def main():
                         scaler.scale(loss * weight).backward()
                     else:
                         (loss * weight).backward()
+                progress.update_loss((total - previous_loss) / encoded[7].shape[0])
                 count += encoded[7].shape[0]
                 if update:
                     step_optimizer(
@@ -539,14 +548,18 @@ def main():
                 torch.cuda.synchronize()
             train_seconds = time.perf_counter() - started
             peak = torch.cuda.max_memory_allocated() / 1024**2 if device.type == "cuda" else 0
-            record, rows = evaluate(model, dev, cnns, device)
+            record, rows = evaluate(model, dev, cnns, device, title="DEV", root=root)
             record.update(
                 train_seconds=train_seconds,
                 peak_train_memory_mb=peak,
                 relevance_train_loss=rel_sum / count,
             )
-            save_result(root, dict(split="dev", epoch=epoch, train_loss=total / count, **record))
-            if record["f_score"] >= best:
+            improved = record["f_score"] >= best
+            if improved:
+                best_epoch = epoch
+            save_result(root, dict(split="dev", epoch=epoch, train_loss=total / count,
+                                   best_epoch=best_epoch, best_f1=max(best, record["f_score"]), **record))
+            if improved:
                 best = record["f_score"]
                 torch.save(
                     dict(
@@ -569,24 +582,26 @@ def main():
         network.eval()
     model.support = support
     test = make_loader(args, "test", tokenizer, preprocess, stress=stress, source=test_file)
-    record, rows = evaluate(model, test, cnns, device, stress)
+    record, rows = evaluate(model, test, cnns, device, stress, title="TEST", root=root)
     source_hash = file_hash(test_file or Path(args.data_dir) / "test.json")
     record["source_sha256"] = source_hash
     record["clean_source_sha256"] = data_audit["splits"]["test"]["sha256"]
     name = f"evaluation-{support}-{stress}" + ("-" + source_hash[:8] if test_file else "")
-    write_json(
-        root / (name + ".json"),
-        dict(
-            split="test",
-            epoch=checkpoint["epoch"],
-            checkpoint_selection="best_dev",
-            variant=args.variant,
-            label_field=args.label_field,
-            **record,
-        ),
+    result = dict(
+        split="test",
+        epoch=checkpoint["epoch"],
+        checkpoint_selection="best_dev",
+        variant=args.variant,
+        label_field=args.label_field,
+        **record,
     )
+    write_json(root / (name + ".json"), result)
     write_json(root / (name + "-predictions.json"), rows)
-    print(json.dumps(record, ensure_ascii=False), flush=True)
+    result["checkpoint"] = str(checkpoint_path)
+    if support == "full" and stress == "none" and not test_file:
+        save_result(root, result)
+    else:
+        log_message(root, name + "\n" + render_result(result))
 
 
 if __name__ == "__main__":

@@ -110,7 +110,7 @@ def run(output, tokenizer_path, device, steps=2):
             for step in range(steps):
                 data.set_epoch(step)
                 batch = next(iter(DataLoader(data,batch_size=2)))
-                batch = {k:v.to(device) for k,v in batch.items()}
+                batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
                 optimizer.zero_grad(set_to_none=True)
                 clean = text(batch['input_ids'],batch['attention_mask'],batch.get('linguistic_features'))
                 assert clean.shape == (2,6,4)

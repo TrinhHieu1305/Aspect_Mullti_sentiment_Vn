@@ -21,11 +21,13 @@ def consistency_weight_at_step(weight, completed_steps, warmup_steps):
     return weight * min(1.0, completed_steps / (warmup_steps - 1))
 
 
-def aspect_ce(logits, labels, class_weights=None):
+def aspect_ce(logits, labels, class_weights=None, focal_gamma=0.0):
     """Per-review, per-aspect CE, with fixed train weights (no batch renormalization)."""
     ce = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(), reduction="none").view_as(
         labels
     )
+    if focal_gamma:
+        ce = ce * (-torch.expm1(-ce)).pow(focal_gamma)
     if class_weights is None:
         return ce
     if class_weights.shape != logits.shape[1:]:
@@ -42,6 +44,7 @@ def clean_noisy_loss(
     temperature=1.0,
     clean_ce_weight=0.5,
     class_weights=None,
+    focal_gamma=0.0,
 ):
     """Logits [B,A,C], labels [B,A], mask [B]; summed-aspect loss scale.
 
@@ -62,8 +65,8 @@ def clean_noisy_loss(
     b, a, _ = clean_logits.shape
     if labels.shape != (b, a) or pair_mask.shape != (b,):
         raise ValueError("Invalid labels or pair mask shape")
-    clean_ce = aspect_ce(clean_logits, labels, class_weights)
-    noisy_ce = aspect_ce(noisy_logits, labels, class_weights)
+    clean_ce = aspect_ce(clean_logits, labels, class_weights, focal_gamma)
+    noisy_ce = aspect_ce(noisy_logits, labels, class_weights, focal_gamma)
     mask = pair_mask.bool()[:, None].expand(b, a)
     if not 0 <= clean_ce_weight <= 1:
         raise ValueError("clean_ce_weight must be in [0, 1]")

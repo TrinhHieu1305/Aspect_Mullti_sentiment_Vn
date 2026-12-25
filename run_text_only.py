@@ -16,7 +16,7 @@ from transformers import get_linear_schedule_with_warmup
 from fcmf_text import build_phobert_text, save_text_bundle, validate_checkpoint
 from noise_reporting import noise_mask, noise_metrics
 from research_reporting import metric_record, write_predictions
-from results_reporting import save_result
+from results_reporting import BatchProgress, log_message, render_robustness, save_result
 from text_only import ASPECTS, POLARITIES, TextOnlyDataset, TextOnlyClassifier, read_split
 from training_steps import accumulation_sample_weight, optimizer_steps_per_epoch, step_optimizer
 from research_protocol import VERSION as METRIC_VERSION
@@ -35,7 +35,7 @@ def view_logits(model, batch, device, noisy=False):
     )
 
 
-def evaluate(model, loader, device, raw, mode):
+def evaluate(model, loader, device, raw, mode, *, title="EVAL", root=None):
     model.eval()
     truth, predictions = ({a: [] for a in ASPECTS} for _ in range(2))
     total, count = 0.0, 0
@@ -44,12 +44,15 @@ def evaluate(model, loader, device, raw, mode):
         torch.cuda.reset_peak_memory_stats()
     evaluation_start = time.perf_counter()
     with torch.no_grad():
-        for batch in loader:
+        progress = BatchProgress(loader, title, root)
+        for batch in progress:
+            previous_loss = total
             labels = batch["labels"].to(device)
             logits = view_logits(model, batch, device)
             total += torch.nn.functional.cross_entropy(
                 logits.flatten(0, 1), labels.flatten(), reduction="sum"
             ).item()
+            progress.update_loss((total - previous_loss) / labels.shape[0])
             count += labels.numel()
             for i, a in enumerate(ASPECTS):
                 truth[a].append(labels[:, i].cpu().numpy())
@@ -87,12 +90,14 @@ def main():
     parser.add_argument("--text_cache_dir", default="cache/text_only")
     parser.add_argument("--noise_normalization", choices=["off", "rules_v3"], default="off")
     parser.add_argument(
-        "--normalization_profile", choices=["full", "conservative", "extended"], default="full"
+        "--normalization_profile",
+        choices=["full", "conservative", "extended", "robust_v2"],
+        default="full",
     )
     parser.add_argument("--feature_residual_limit", type=float, default=0.5)
     parser.add_argument("--zero_init_feature_residual", action="store_true")
     parser.add_argument("--clean_ce_weight", type=float, default=0.5)
-    parser.add_argument("--sentiment_loss", choices=("ce", "weighted_ce"), default="ce")
+    parser.add_argument("--sentiment_loss", choices=("ce", "weighted_ce", "focal"), default="ce")
     parser.add_argument("--consistency_warmup_epochs", type=int, default=0)
     parser.add_argument("--guard_pairs", action="store_true")
     parser.add_argument(
@@ -283,6 +288,7 @@ def main():
     else:
         model = TextOnlyClassifier(args.pretrained_model).to(device)
     checkpoint_path = root / f"seed_{args.seed}_text_only_model.pth"
+    log_message(root, f"VN_SCL | seed {args.seed} | {args.label_field} | {root}")
 
     def loader(split, shuffle=False, source=None):
         raw = read_split(source or Path(args.data_dir) / f"{split}.json")
@@ -309,10 +315,15 @@ def main():
         from consistency_learning import aspect_ce, clean_noisy_loss, consistency_weight_at_step
 
         class_weights = None
-        if args.sentiment_loss == "weighted_ce":
+        focal_gamma = 0.0
+        if args.sentiment_loss in ("weighted_ce", "focal"):
             from TCVA_losses import loss_policy
 
-            args.sentiment_objective = loss_policy(data_audit["splits"]["train"], "weighted_ce")
+            args.sentiment_objective = loss_policy(data_audit["splits"]["train"], args.sentiment_loss)
+        if args.sentiment_loss == "focal":
+            focal_gamma = args.sentiment_objective["gamma"]
+            args.objective_version += "-focal-v1"
+        elif args.sentiment_loss == "weighted_ce":
             args.objective_version += "-weighted-v1"
             class_weights = torch.tensor(
                 args.sentiment_objective["class_weights"], device=device, dtype=torch.float32
@@ -345,6 +356,7 @@ def main():
             optimizer, int(steps * args.warmup_proportion), steps
         )
         best = -1.0
+        best_epoch = None
         completed_steps = 0
         warmup_steps = args.consistency_warmup_epochs * (steps // args.num_train_epochs)
         for epoch in range(args.num_train_epochs):
@@ -363,16 +375,17 @@ def main():
             if args.guard_pairs:
                 pair_counts.update(rejected_cues=0, rejected_length=0)
             by_kind = {}
-            for step, batch in enumerate(train):
+            progress = BatchProgress(train, f"TRAIN epoch {epoch} of {args.num_train_epochs} (zero-based)", root)
+            for step, batch in enumerate(progress):
                 labels = batch["labels"].to(device)
                 logits = view_logits(model, batch, device)
                 if not args.consistency_learning:
-                    if class_weights is None:
+                    if class_weights is None and not focal_gamma:
                         loss = torch.nn.functional.cross_entropy(
                             logits.flatten(0, 1), labels.flatten()
                         ) * len(ASPECTS)
                     else:
-                        loss = aspect_ce(logits, labels, class_weights).sum(1).mean()
+                        loss = aspect_ce(logits, labels, class_weights, focal_gamma).sum(1).mean()
                 else:
                     # Reuse clean output for a batch with no effective token changes.
                     noisy_logits = (
@@ -391,6 +404,7 @@ def main():
                         args.consistency_temperature,
                         args.clean_ce_weight,
                         class_weights=class_weights,
+                        focal_gamma=focal_gamma,
                     )
                     for key, value in components.items():
                         component_sums[key] += value.detach().item() * labels.shape[0]
@@ -405,7 +419,9 @@ def main():
                             counts[key] += int(batch[key][i])
                 if not torch.isfinite(loss):
                     raise RuntimeError("Nonfinite training loss")
-                total += loss.item() * labels.shape[0]
+                batch_loss = loss.item()
+                progress.update_loss(batch_loss)
+                total += batch_loss * labels.shape[0]
                 count += labels.shape[0]
                 sample_weight, update = accumulation_sample_weight(
                     step,
@@ -436,7 +452,7 @@ def main():
             )
             dev_start = time.perf_counter()
             record, truth, predictions = evaluate(
-                model, dev, device, dev_raw, args.noise_normalization
+                model, dev, device, dev_raw, args.noise_normalization, title="DEV", root=root
             )
             # Same summed-aspect loss scale as FCMF.
             record["eval_loss"] *= len(ASPECTS)
@@ -465,9 +481,13 @@ def main():
                     effective_ratio=pair_counts["pair_mask"] / count,
                     **pair_counts,
                 )
-                print("Clean/noisy pairs:", json.dumps(record["noise_pair_counts"]), flush=True)
-            save_result(root, dict(split="dev", epoch=epoch, train_loss=total / count, **record))
-            if record["f_score"] >= best:
+                log_message(root, "Clean/noisy pairs: " + json.dumps(record["noise_pair_counts"]))
+            improved = record["f_score"] >= best
+            if improved:
+                best_epoch = epoch
+            save_result(root, dict(split="dev", epoch=epoch, train_loss=total / count,
+                                   best_epoch=best_epoch, best_f1=max(best, record["f_score"]), **record))
+            if improved:
                 best = record["f_score"]
                 torch.save(
                     dict(
@@ -503,9 +523,10 @@ def main():
 
             def predict(source):
                 raw, batches = loader(split, source=source)
-                return evaluate(model, batches, device, raw, args.noise_normalization)
+                return evaluate(model, batches, device, raw, args.noise_normalization,
+                                title=f"{split.upper()} {Path(source).stem}", root=root)
 
-            score_suite(
+            suite = score_suite(
                 root,
                 Path(args.score_suite),
                 Path(args.data_dir),
@@ -514,9 +535,16 @@ def main():
                 checkpoint["epoch"],
                 args.label_field,
             )
+            if split == "test":
+                save_result(root, dict(suite["clean"], split=split, epoch=checkpoint["epoch"],
+                                       checkpoint=str(checkpoint_path), label_field=args.label_field,
+                                       robustness=suite["summary"]))
+            else:
+                log_message(root, render_robustness(suite["summary"]))
             return
         raw, test = loader("test", source=args.eval_file)
-        record, truth, predictions = evaluate(model, test, device, raw, args.noise_normalization)
+        record, truth, predictions = evaluate(model, test, device, raw, args.noise_normalization,
+                                             title="TEST", root=root)
         record["eval_loss"] *= len(ASPECTS)
         source_hash = file_hash(args.eval_file or Path(args.data_dir) / "test.json")
         record.update(
@@ -534,7 +562,7 @@ def main():
             )
             write_predictions(root, name, truth, predictions)
         else:
-            save_result(root, test_record)
+            save_result(root, dict(test_record, checkpoint=str(checkpoint_path)))
             write_predictions(root, "test", truth, predictions)
 
 

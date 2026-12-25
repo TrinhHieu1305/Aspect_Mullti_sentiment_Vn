@@ -232,8 +232,8 @@ def summarize(root, tasks, suite, seeds):
         rows=rows,
         aggregates=aggregates,
         incomplete_tasks=issues,
-        expected_runs=len(LEVELS) * len(seeds),
-        expected_evaluations=len(LEVELS) * len(seeds) * (len(LEVELS) + 1),
+        expected_runs=sum(t.get("stage") == "train" for t in tasks),
+        expected_evaluations=len(tasks),
     )
     write_json(root / "noise_summary.json", report)
     for name, values in (("noise_results.csv", rows), ("noise_summary.csv", aggregates)):

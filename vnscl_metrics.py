@@ -26,11 +26,29 @@ def save(path, data):
     temp.replace(path)
 
 
+def local_run(folder, run):
+    """Find a run whose lock was written on another machine, Linux or Windows.
+
+    The recorded path wins when it exists. Callers still verify the checkpoint hash.
+    """
+    if not Path(run).is_dir():
+        parts = run.replace("\\", "/").split("/")[-3:]
+        copied = folder.joinpath(*parts)
+        if parts[0] == "runs" and ".." not in parts and copied.is_dir():
+            return str(copied)
+    return run
+
+
 def read_selection(path):
     doc = read(Path(path))
     lock = doc["lock"]
     if digest(lock) != doc["sha256"]:
         raise ValueError("Selection lock mismatch")
+    folder = Path(path).resolve().parent
+    for runs in lock["models"].values():
+        for item in runs:
+            if "run" in item:
+                item["run"] = local_run(folder, item["run"])
     return lock
 
 

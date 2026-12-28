@@ -11,7 +11,8 @@ from phobert_common.preprocessing.augmentation import BenchmarkNoise, NoiseAugme
 from phobert_common.preprocessing.normalization_v3 import VietnameseNormalizerV3
 from phobert_common.preprocessing.vietnamese import profile_normalizer
 from run_vnscl_c0_c4 import BASE, Experiment, candidates, choose
-from vnscl_metrics import read, save, validate_suite, verify_selection
+from phobert_common.config import digest, file_hash
+from vnscl_metrics import locked_c4, read, save, validate_suite, verify_selection
 from robustness_benchmark import build
 
 try:
@@ -66,6 +67,41 @@ class Selection(unittest.TestCase):
             (suite / "typo-0.3.json").write_text("[]")
             with self.assertRaises(ValueError):
                 validate_suite(suite, source, "dev")
+
+    def test_lock_copied_from_another_machine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "vnscl"
+            run = root / "runs" / "abc-seed-2" / "attempt-0000"
+            run.mkdir(parents=True)
+            checkpoint = run / "seed_2_text_only_model.pth"
+            checkpoint.write_bytes(b"weights")
+            path = root / "locked.json"
+
+            def lock(recorded):
+                item = dict(seed=2, run=recorded, config={}, checkpoint=file_hash(checkpoint))
+                value = dict(experiment={}, models=dict(C4=[item]))
+                save(path, dict(lock=value, sha256=digest(value)))
+                return path.read_bytes()
+
+            suffix = "runs/abc-seed-2/attempt-0000"
+            for recorded in (
+                "/no-such-server/out/seed-2/vnscl/" + suffix,
+                "Q:\\no-such-pc\\vnscl\\" + suffix.replace("/", "\\"),
+                str(run),
+            ):
+                with self.subTest(recorded):
+                    original = lock(recorded)
+                    self.assertEqual(locked_c4(path, 2)[0], checkpoint)
+                    verify_selection(path, run, 2, {})
+                    self.assertEqual(path.read_bytes(), original)
+            # A path that does not end in this lock's own runs folder is never guessed.
+            for recorded in ("/no-such-server/other/abc-seed-2/attempt-0000", "/x/runs/../vnscl"):
+                lock(recorded)
+                self.assertFalse(locked_c4(path, 2)[0].is_file())
+            lock("/no-such-server/vnscl/" + suffix)
+            checkpoint.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                verify_selection(path, run, 2, {})
 
     def test_full_selection_without_test_and_locked_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

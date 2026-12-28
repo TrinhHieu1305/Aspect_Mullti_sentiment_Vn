@@ -79,6 +79,14 @@ def profile_normalizer(normalizer, profile):
         from .restoration import ContextRestorer, RestoringNormalizer
 
         return RestoringNormalizer(robust_rules(normalizer), ContextRestorer.load())
+    if profile == "robust_v3":
+        from .restoration import RestoringNormalizer
+        from .restoration_v3 import RateRestorer
+
+        # Same rules and word counts as robust_v2, with a per-comment loss rate.
+        result = RestoringNormalizer(robust_rules(normalizer), RateRestorer.load())
+        result.metadata["profile"] = profile
+        return result
     return _restrict_rules(normalizer, profile)
 
 

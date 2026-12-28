@@ -1,17 +1,14 @@
 """Training-only loss policies; class weights are estimated from train labels only."""
 
 import math
-import torch
-from torch.nn import functional as F
 from baseline_data import ASPECTS
 
 
+WEIGHTED = ("weighted_ce", "sqrt_ce", "capped_ce")
+
+
 def loss_policy(train_audit, kind="ce", gamma=2.0):
-    if (
-        kind not in ("ce", "weighted_ce", "focal")
-        or not math.isfinite(gamma)
-        or gamma < 0
-    ):
+    if kind not in ("ce", *WEIGHTED, "focal") or not math.isfinite(gamma) or gamma < 0:
         raise ValueError("Invalid sentiment loss policy")
     counts, weights = [], []
     for aspect in ASPECTS:
@@ -24,7 +21,13 @@ def loss_policy(train_audit, kind="ce", gamma=2.0):
         present = sum(n > 0 for n in values)
         counts.append(values)
         # Absent classes have no training targets and receive weight zero.
-        weights.append([sum(values) / (present * n) if n else 0.0 for n in values])
+        row = [sum(values) / (present * n) if n else 0.0 for n in values]
+        if present and kind in ("sqrt_ce", "capped_ce"):
+            # The mean inverse-frequency weight over training examples is one.
+            row = [math.sqrt(w) if kind == "sqrt_ce" else min(w, 5.0) for w in row]
+            scale = sum(values) / sum(w * n for w, n in zip(row, values))
+            row = [w * scale for w in row]
+        weights.append(row)
     return dict(
         version="aspect-loss-v1",
         kind=kind,
@@ -38,8 +41,11 @@ def loss_policy(train_audit, kind="ce", gamma=2.0):
 
 
 def sentiment_loss(logits, targets, aspect, policy):
+    import torch
+    from torch.nn import functional as F
+
     ce = F.cross_entropy(logits.float(), targets, reduction="none")
-    if policy["kind"] == "weighted_ce":
+    if policy["kind"] in WEIGHTED:
         weights = logits.new_tensor(
             policy["class_weights"][aspect], dtype=torch.float32
         )

@@ -8,8 +8,8 @@ run_balanced_stage() {
     if [[ "$stage" == summarize ]]; then
         if (( $# != 0 )); then echo "Usage: bash summarize.sh" >&2; return 2; fi
     else
-        if [[ $# != 1 || ! "${1:-}" =~ ^[012]$ ]]; then
-            echo "Usage: bash $0 {0|1|2}" >&2
+        if [[ $# != 1 || ! "${1:-}" =~ ^[0123]$ ]]; then
+            echo "Usage: bash $0 {0|1|2|3}" >&2
             return 2
         fi
         flags+=(--seed "$1")

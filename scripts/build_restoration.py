@@ -1,4 +1,4 @@
-"""Build word counts for the robust_v2 profile from train.json only."""
+"""Build word counts for the robust_v2 and robust_v3 profiles from train.json only."""
 
 import argparse
 import json

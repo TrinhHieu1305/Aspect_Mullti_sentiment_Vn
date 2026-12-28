@@ -5,33 +5,51 @@ None/Negative/Neutral/Positive. Văn bản là đầu vào chính; ảnh và ROI
 
 ## Chạy chính thức VN_SCL và TCVA_full
 
-Kích hoạt môi trường P40 trên server, chuẩn bị Java, PhoBERT, VnCoreNLP,
-ảnh và trọng số ResNet152. Từ thư mục gốc đã có train/dev/test và roi_data.csv, chạy
+Kích hoạt môi trường Python trên server Linux/P40. Chuẩn bị JDK, PhoBERT,
+VnCoreNLP, ảnh, trọng số ResNet152, các tệp train/dev/test và `roi_data.csv`.
+Từ thư mục gốc, chạy cả hai nội dung cho riêng **seed 3** bằng một lệnh.
 
 ```bash
-bash train_content1.sh 0
-bash train_content2.sh 0
-bash train_content1.sh 1
-bash train_content2.sh 1
-bash train_content1.sh 2
-bash train_content2.sh 2
-bash summarize.sh
+bash train_balanced.sh 3
 ```
 
-Chạy từng dòng riêng. Mỗi lệnh train yêu cầu đúng một seed (0, 1 hoặc 2).
-Có thể bắt đầu từ bất kỳ seed nào. VN_SCL thử nhiều cấu hình C0–C4 và chọn trên
-dev riêng cho seed đó. TCVA cần C4 cùng seed. Khi chạy lại, chương trình kiểm
-tra khóa C4 và dùng lại kết quả đã hoàn tất. Nếu TCVA dừng giữa chừng, lưu riêng
-thư mục TCVA_full dở trước khi chạy lại.
+VN_SCL chọn cấu hình C0–C4 trên dev và ghi `vnscl/locked.json`. Sau khi VN_SCL
+hoàn tất, chương trình kiểm tra seed, dữ liệu và SHA-256 của checkpoint C4.
+TCVA_full tự nạp encoder, phần tăng cường đặc trưng ngôn ngữ và scaler từ C4,
+khởi tạo classifier mới cho `text_img_label` rồi train 8 epoch. Xem nguồn
+trọng số trong `TCVA_full/text_transfer.json`. Nếu VN_SCL gặp lỗi hoặc C4
+không hợp lệ, quy trình dừng trước khi train TCVA.
+
+Kết quả seed 3 mặc định nằm trong `output/VN_SCL_TCVA_balanced/seed-3/`.
+Mở `TCVA_full/clean_metrics.csv` để xem `precision_seed_3`, `recall_seed_3`
+và `f1_seed_3` trên test sạch của checkpoint tốt nhất trên dev. Lọc bỏ các
+dòng có `aspect=all` hoặc `sentiment=all` để lấy đúng 24 cặp khía cạnh–nhãn.
+11 dòng còn lại gồm 6 trung bình theo khía cạnh, 4 trung bình theo nhãn và
+1 trung bình chung. `vnscl/clean_metrics.csv` có cùng cấu trúc cho từng mô hình C0–C4.
+
+Để chạy riêng từng nội dung, dùng `bash train_content1.sh 3` cho VN_SCL hoặc
+`bash train_content2.sh 3` cho TCVA sau khi VN_SCL đã hoàn tất. Khi chạy lại,
+chương trình kiểm tra khóa C4 và dùng lại kết quả hợp lệ. Nếu TCVA bị gián
+đoạn, hãy lưu thư mục `TCVA_full` dở dưới tên khác trước khi chạy lại TCVA.
 
 Các script tự cấu hình Java. Có thể đặt `PYTHON`, `DATA_DIR`, `IMAGE_DIR`,
 `PHOBERT_DIR`, `VNCORENLP_DIR` và `OUTPUT_DIR` trước khi chạy. Mặc định kết quả
 nằm trong `output/VN_SCL_TCVA_balanced/seed-N/`. Cả hai runner Python nhận
 `--output_root` là thư mục **cha** của seed và yêu cầu `--seed N` khi train.
-`run_balanced_research.py --stage all` chạy hai nội dung cho cùng một seed.
+Mỗi lệnh train nhận đúng một seed (0, 1, 2 hoặc 3).
 
-Từng seed có báo cáo riêng với cột độ lệch chuẩn để trống. Sau khi đủ cả hai
-nội dung của 3 seed, `bash summarize.sh` chỉ đọc kết quả và ghi báo cáo tổng
+### Tổng hợp riêng ba seed 0, 1, 2
+
+```bash
+bash train_balanced.sh 0
+bash train_balanced.sh 1
+bash train_balanced.sh 2
+bash summarize.sh
+```
+
+Từng seed có báo cáo riêng với cột độ lệch chuẩn để trống. Seed 3 được báo cáo
+riêng và không tham gia tổng hợp. Sau khi đủ cả hai nội dung của seed 0, 1, 2,
+`bash summarize.sh` chỉ đọc kết quả và ghi báo cáo tổng
 hợp trong `summary/`. Xem `summary/selected_configs.json` để biết cấu hình
 C0–C4 từng seed. Độ lệch chuẩn phản ánh cả khác biệt do chọn cấu hình trên dev.
 
@@ -45,6 +63,58 @@ C0–C4 từng seed. Độ lệch chuẩn phản ánh cả khác biệt do chọ
   Hai báo cáo dùng hai bộ nhãn khác nhau, cần diễn giải riêng.
 
 Các lệnh ma trận cũ bên dưới vẫn dùng cấu hình đối chứng.
+
+## Đối chứng bài báo trên ba seed
+
+Từ thư mục dự án trên máy train, dùng đường dẫn gốc đã tạo lock C4. Đặt
+`OUTPUT_DIR` cho kết quả balanced và `--paper` cho thực nghiệm mới. Ví dụ
+
+```bash
+export PYTHON="$PWD/.venv/bin/python"
+export OUTPUT_DIR="$PWD/output/VN_SCL_TCVA_balanced"
+export CUDA_VISIBLE_DEVICES=1
+bash train_paper.sh plan
+bash train_paper.sh audit
+bash train_paper.sh select
+bash train_paper.sh all
+```
+
+- `audit` kiểm tra ba seed, ghi `output/paper_study/audit.json`, xuất riêng
+  kết quả đã xác minh và trả mã 1 nếu thiếu dữ liệu. Dùng `--text_root` trỏ
+  tới thư mục chứa các seed của PhoBERT, mặc định
+  `output/Phobert_text_only/baselines/text_only-text_img_label`.
+  `--noise` mặc định là `output/noise_official`. Các bản sao lock chỉ được
+  giải đường dẫn tương đối khi kiểm tra VN_SCL.
+- `select` chọn một loss chung cho mọi mô hình TCVA trước khi chấm Test. Lệnh
+  train TCVA_full và TCVA_text_only với `ce`, `weighted_ce`, `focal` trên ba
+  seed, chỉ dùng Dev để chọn epoch. Loss có F1 Dev trung bình cao nhất trên cả
+  hai mô hình và ba seed được khóa trong `output/paper_study/loss_selection.json`.
+  `train`, `evaluate` và `report` từ chối chạy khi chưa có file này. TCVA_full
+  `weighted_ce` lấy lại từ balanced nên không train lại, nhưng Test của nó đã
+  được chấm trước đó, file khóa ghi rõ ở `test_already_scored`.
+- Có thể chia theo GPU bằng `select --seed 0` hoặc `select --only TCVA_full_ce`.
+  Loss chỉ được khóa khi đủ 18 kết quả Dev. Dùng `--fixed_loss` ở mọi lệnh để bỏ
+  bước chọn và giữ `weighted_ce` như trước, với một `--paper` riêng.
+- `all` tổng hợp balanced, chạy `select` nếu chưa có, tổng cộng 48 lượt train
+  (36 lượt với `--fixed_loss`), đánh giá thêm 5 điều kiện
+  cho mỗi F5 và ghi báo cáo. Phải có C0–C4 và F5 sạch cả ba seed trước khi
+  tổng hợp. Kiểm tra riêng PhoBERT và noise trong audit, kể cả khi đã có
+  báo cáo chính. Runner không tự chạy lại sweep hay thay thế dữ liệu thiếu.
+- Chạy từng phần bằng `train`, `evaluate`, `report`. Ví dụ
+  `bash train_paper.sh train --only TCVA_text_only --seed 1` hoặc
+  `bash train_paper.sh train --only controls --seed 2`. Dùng `--extended`
+  khi train và report để thêm 5 ablation và 4 đối chứng loss trên mỗi seed
+  (hai loss không được chọn, chỉ chấm Test sau khi đã khóa loss).
+  Không chạy đồng thời cùng cấu hình và seed. Có thể chạy lại lệnh khi bị ngắt.
+  Lượt có biên nhận và hash hợp lệ được tái sử dụng. Lượt dở được giữ riêng.
+- FCMF dùng `--fixed_four` cả dev và test. F0 khởi tạo từ PhoBERT, F1–F5
+  chuyển từ C4 cùng seed. F2–F5 giữ chú ý token theo khía cạnh, trừ ablation
+  tắt riêng. Hai đối chứng VN_SCL giữ cấu hình C2 và C3, chỉ đổi loss.
+- Trong `summary/` hoặc `extended_summary/`, đọc `text.csv` và `visual.csv`
+  theo hai nhãn riêng. `paired.csv` ghi chênh lệch F1 từng seed theo thứ tự
+  phép trừ, tỷ lệ mất khía cạnh và đảo cực, số mẫu ảnh giúp/hại so với
+  logits văn bản nội bộ F5. Điểm ở thang 0–1. `resources.csv` ghi thời gian
+  theo giây, VRAM đỉnh khi train (MiB) và số tham số học được khi có số đo.
 
 ## Đọc mã nguồn từ đâu?
 

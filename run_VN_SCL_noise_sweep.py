@@ -60,6 +60,9 @@ def build_suite(source, output):
 def plan(args):
     """Return sequential trainer commands; do not create files or load models."""
     root = Path(args.output_root).resolve()
+    # The default adds no flag, so existing sweeps keep their exact commands.
+    name = getattr(args, "normalization_profile", "full")
+    profile = [] if name == "full" else ["--normalization_profile", name]
     common = [
         "--data_dir",
         str(Path(args.data_dir).resolve()),
@@ -69,6 +72,7 @@ def plan(args):
         str(Path(args.vncorenlp).resolve()),
         "--noise_normalization",
         "rules_v3",
+        *profile,
         "--label_field",
         "text_label",
         "--text_cache_dir",
@@ -370,6 +374,12 @@ def main():
         parser.add_argument("--" + name, default=default)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument(
+        "--normalization_profile",
+        choices=["full", "conservative", "extended", "robust_v2", "robust_v3"],
+        default="full",
+        help="robust_v3 restores missing diacritics before PhoBERT",
+    )
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(

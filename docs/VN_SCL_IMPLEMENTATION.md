@@ -187,7 +187,7 @@ Chạy trên máy không GPU vẫn kiểm tra CPU FP32 và ghi rõ CUDA FP16 ch�
 kiểm chứng. Các bảng DEV/TEST của verifier dùng dữ liệu/model nhỏ trong test,
 không phải F1 của một lượt train pretrained ViMACSA. Không cần cài lại Torch/CUDA.
 
-## Chuẩn hóa `robust_v2` (ứng viên thứ tư của C1)
+## Chuẩn hóa `robust_v2`
 
 Các profile `full`, `conservative`, `extended` chỉ thay những từ có trong danh
 sách cố định. `robust_v2` thêm bộ khôi phục theo ngữ cảnh trong
@@ -199,9 +199,41 @@ sách cố định. `robust_v2` thêm bộ khôi phục theo ngữ cảnh trong
 - Teencode: thêm `đc`, `wf`, `cf`, `rs`, `gđ` và các viết tắt có ngữ cảnh.
 
 Từ chỉ được sửa khi xác suất đạt 0,9, hoặc 0,97 nếu có cách đọc mang cảm xúc hay
-phủ định. Runner so sánh bốn profile trên dev rồi mới chọn; `robust_v2` không
-mặc nhiên được chọn. Sau khi đổi train, chạy `python scripts/build_restoration.py`.
+phủ định. Sau khi đổi train, chạy `python scripts/build_restoration.py`.
 
 Giới hạn: bộ này sửa đúng kiểu nhiễu của benchmark tổng hợp, chưa đo trên tập lỗi tự
 nhiên có nhãn. Trên dev gốc vẫn có từ đúng bị sửa sai, ví dụ `đèn ngay đầu giường`
 thành `ngày`. Thiếu chữ làm từ thành một âm tiết khác thường không sửa được.
+
+## Chuẩn hóa `robust_v3` (ứng viên thứ tư của C1)
+
+`robust_v3` thay `robust_v2` trong danh sách ứng viên C1, nên số lượt train không
+đổi. `robust_v2` vẫn giữ nguyên để đọc checkpoint cũ. Bản mới nằm trong
+`phobert_common/preprocessing/restoration_v3.py`, dùng chung luật và số đếm từ
+train với `robust_v2`, chỉ khác cách quyết định khôi phục dấu:
+
+- Ước lượng tỷ lệ mất dấu của từng bình luận từ số từ còn dấu và số từ có khả
+  năng đã mất dấu. Câu gõ không dấu được khôi phục mạnh hơn, câu đủ dấu gần như
+  giữ nguyên. Xem giá trị này bằng `RateRestorer.loss_rate(text)`.
+- Khôi phục cả từ một chữ cái như `o` thành `ở`.
+- `hong` được đổi thành `không`. Ngoại lệ, giữ nguyên: nghĩa "hồng" (hoa hong, màu
+  hong), nghĩa "hỏng" (bị hong, hư hong, hoặc `hong` đứng cuối cụm từ) và tên riêng
+  (Hong Phat). `robust_v2` không có thay đổi này.
+- Từ thường cần xác suất 0,8. Từ có cách đọc mang cảm xúc hoặc phủ định vẫn cần 0,97.
+
+Tham số được chọn trên phần giữ lại của train. Kết quả trên 1.000 bình luận dev,
+tính theo phần trăm số từ bị mất dấu:
+
+| Mức mất dấu | `robust_v2` đúng | `robust_v3` đúng | `robust_v2` sai | `robust_v3` sai |
+|---|---:|---:|---:|---:|
+| 30% | 83,8 | 88,3 | 1,1 | 1,7 |
+| 50% | 83,0 | 88,4 | 1,2 | 1,8 |
+| Toàn bộ câu | 81,9 | 89,1 | 1,2 | 1,9 |
+
+Phần còn lại được giữ nguyên không dấu. Noise sweep mặc định vẫn dùng `full`. Để
+dùng bản mới, thêm `--normalization_profile robust_v3` và một `OUTPUT_ROOT` mới:
+
+```bash
+OUTPUT_ROOT="$PWD/output/noise_robust_v3" bash train_VN_SCL_noise_sweep.sh \
+  --normalization_profile robust_v3 --execute
+```

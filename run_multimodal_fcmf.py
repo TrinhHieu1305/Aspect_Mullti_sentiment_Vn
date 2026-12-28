@@ -33,9 +33,10 @@ def warmup_linear(x, warmup=0.002):
         return x/warmup
     return 1.0 - x
 
-def macro_f1(y_true, y_pred):
+def macro_f1(y_true, y_pred, fixed_four=False):
     p_macro, r_macro, f_macro, _ \
-      = precision_recall_fscore_support(y_true, y_pred, average='macro',zero_division=0.0)
+      = precision_recall_fscore_support(y_true, y_pred, average='macro',
+                                       labels=[0, 1, 2, 3] if fixed_four else None, zero_division=0.0)
 
     return p_macro, r_macro, f_macro
 
@@ -52,6 +53,8 @@ def load_model(path):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--fixed_four', action='store_true',
+                        help='Select on dev and score test using all four classes')
     parser.add_argument('--text_encoder', choices=['xlm-roberta', 'phobert'], default='xlm-roberta')
     parser.add_argument('--label_field', choices=['text_label', 'text_img_label'], default='text_img_label')
     parser.add_argument('--noise_normalization', choices=['off', 'rules_v3'], default='off')
@@ -626,7 +629,7 @@ def main():
                     tr = np.concatenate(true_label_list[idx2asp[id_asp]])
                     pr = np.concatenate(pred_label_list[idx2asp[id_asp]])
 
-                    precision, recall, f1_score = macro_f1(tr,pr)
+                    precision, recall, f1_score = macro_f1(tr, pr, args.fixed_four)
                     aspect_metrics[idx2asp[id_asp]] = [float(precision), float(recall), float(f1_score)]
 
                     aspect_rs = {idx2asp[id_asp]:[precision,recall,f1_score]}
@@ -820,7 +823,7 @@ def main():
             tr = np.concatenate(true_label_list[idx2asp[id_asp]])
             pr = np.concatenate(pred_label_list[idx2asp[id_asp]])
 
-            precision, recall, f1_score = macro_f1(tr,pr)
+            precision, recall, f1_score = macro_f1(tr, pr, args.fixed_four)
             aspect_metrics[idx2asp[id_asp]] = [float(precision), float(recall), float(f1_score)]
 
             aspect_rs = {idx2asp[id_asp]:[precision,recall,f1_score]}
@@ -861,7 +864,6 @@ def main():
             if args.visual_support == 'full':
                 save_result(args.output_dir, record)
             else:
-                from pathlib import Path
                 Path(args.output_dir, prediction_split + '_results.json').write_text(
                     json.dumps(record, indent=2), encoding='utf-8')
             writer.write("***** Test results *****\n")

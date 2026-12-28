@@ -246,6 +246,22 @@ class Content2Tests(unittest.TestCase):
                 patch.object(trainer, "features", side_effect=features),
             ):
                 trainer.main()
+                self.assertTrue((root / "run/evaluation-full-none.json").exists())
+                trainer.make_loader.reset_mock()
+                dev_only = ["dev-only" if x == str(root / "run") else x for x in argv]
+                dev_only[dev_only.index("dev-only")] = str(root / "dev-only")
+                with patch("sys.argv", [*dev_only, "--skip_test"]):
+                    trainer.main()
+                self.assertEqual(
+                    [c.args[1] for c in trainer.make_loader.call_args_list], ["train", "dev"]
+                )
+                self.assertFalse(list((root / "dev-only").glob("evaluation-*")))
+                evaluate = ["run_TCVA.py", "--output_dir", str(root / "dev-only"), "--evaluate_only"]
+                with patch("sys.argv", [*evaluate, "--no_cuda"]):
+                    trainer.main()
+                self.assertTrue((root / "dev-only/evaluation-full-none.json").exists())
+                with patch("sys.argv", [*evaluate, "--skip_test"]), self.assertRaises(SystemExit):
+                    trainer.main()
                 with patch(
                     "sys.argv",
                     [

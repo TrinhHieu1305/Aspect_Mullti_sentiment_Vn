@@ -239,6 +239,11 @@ def main():
     parser.add_argument("--test_file", help="Evaluation-only frozen robustness JSON")
     parser.add_argument("--evaluate_only", action="store_true")
     parser.add_argument(
+        "--skip_test",
+        action="store_true",
+        help="Train and choose the epoch on dev only; score test later with --evaluate_only",
+    )
+    parser.add_argument(
         "--support", choices=["full", "no_image", "no_roi", "no_visual"], default="full"
     )
     parser.add_argument("--stress", choices=["none", "shuffled", "zero"], default="none")
@@ -251,6 +256,8 @@ def main():
         args.test_file,
     )
     evaluating = args.evaluate_only
+    if evaluating and args.skip_test:
+        parser.error("--skip_test is training-only")
     if evaluating:
         args = argparse.Namespace(
             **json.loads((root / "run_config.json").read_text(encoding="utf-8"))
@@ -551,6 +558,7 @@ def main():
             record, rows = evaluate(model, dev, cnns, device, title="DEV", root=root)
             record.update(
                 train_seconds=train_seconds,
+                trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
                 peak_train_memory_mb=peak,
                 relevance_train_loss=rel_sum / count,
             )
@@ -572,6 +580,9 @@ def main():
                     checkpoint_path,
                 )
                 write_json(root / "dev_predictions.json", rows)
+        if args.skip_test:
+            log_message(root, f"Best dev epoch = {best_epoch} | F1 = {best:.6f} | Test not scored")
+            return
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     if checkpoint["contract"] != contract or checkpoint["data_audit"] != data_audit:
         raise ValueError("Checkpoint configuration/preprocessing/data mismatch")

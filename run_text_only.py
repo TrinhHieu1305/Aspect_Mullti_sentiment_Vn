@@ -91,13 +91,14 @@ def main():
     parser.add_argument("--noise_normalization", choices=["off", "rules_v3"], default="off")
     parser.add_argument(
         "--normalization_profile",
-        choices=["full", "conservative", "extended", "robust_v2"],
+        choices=["full", "conservative", "extended", "robust_v2", "robust_v3"],
         default="full",
     )
     parser.add_argument("--feature_residual_limit", type=float, default=0.5)
     parser.add_argument("--zero_init_feature_residual", action="store_true")
     parser.add_argument("--clean_ce_weight", type=float, default=0.5)
-    parser.add_argument("--sentiment_loss", choices=("ce", "weighted_ce", "focal"), default="ce")
+    parser.add_argument("--sentiment_loss", choices=("ce", "weighted_ce", "sqrt_ce", "capped_ce", "focal"), default="ce")
+    parser.add_argument("--focal_gamma", type=float, choices=(1.0, 2.0), default=2.0)
     parser.add_argument("--consistency_warmup_epochs", type=int, default=0)
     parser.add_argument("--guard_pairs", action="store_true")
     parser.add_argument(
@@ -316,14 +317,16 @@ def main():
 
         class_weights = None
         focal_gamma = 0.0
-        if args.sentiment_loss in ("weighted_ce", "focal"):
+        if args.sentiment_loss != "ce":
             from TCVA_losses import loss_policy
 
-            args.sentiment_objective = loss_policy(data_audit["splits"]["train"], args.sentiment_loss)
+            args.sentiment_objective = loss_policy(
+                data_audit["splits"]["train"], args.sentiment_loss, args.focal_gamma
+            )
         if args.sentiment_loss == "focal":
             focal_gamma = args.sentiment_objective["gamma"]
             args.objective_version += "-focal-v1"
-        elif args.sentiment_loss == "weighted_ce":
+        elif args.sentiment_loss != "ce":
             args.objective_version += "-weighted-v1"
             class_weights = torch.tensor(
                 args.sentiment_objective["class_weights"], device=device, dtype=torch.float32

@@ -16,10 +16,11 @@ from phobert_common.preprocessing.normalization_v3 import VietnameseNormalizerV3
 from phobert_common.preprocessing.vietnamese import normalize, profile_normalizer
 from research_protocol import VERSION
 from robustness_benchmark import build
-from vnscl_metrics import read, save, validate_suite
+from vnscl_metrics import read, read_selection, save, validate_suite
 
 ROOT = Path(__file__).resolve().parent
-SEEDS = (0, 1, 2)
+SEEDS = (0, 1, 2, 3, 4)
+ORDER = ("C0", "C3", "C4", "C1", "C2")
 GROUPS = ["negation", "intensity", "emoji", "punctuation", "surface", "length"]
 BASE = dict(
     noise_normalization="off",
@@ -48,11 +49,45 @@ BASE = dict(
 )
 
 
+def fixed_configs(path, data):
+    lock = read_selection(path)
+    identity = lock["experiment"]
+    if identity["metric"] != VERSION or identity["data"] != data:
+        raise ValueError("Incompatible source data or metric")
+    if set(lock["models"]) != set(ORDER):
+        raise ValueError("Expected C0-C4")
+    configs = {}
+    for model in ORDER:
+        (item,) = lock["models"][model]
+        cfg = item["config"]
+        if item["seed"] != identity["seed"] or set(cfg) - {"focal_gamma"} != set(BASE):
+            raise ValueError("Unexpected seed or training options")
+        configs[model] = cfg
+    check_pair(configs)
+    return configs
+
+
+def check_pair(configs):
+    c3, c4 = configs["C3"], configs["C4"]
+    allowed = {
+        "consistency_weight",
+        "consistency_temperature",
+        "consistency_warmup_epochs",
+    }
+    if (
+        not c3["consistency_learning"]
+        or c3["consistency_weight"] != 0
+        or not c4["consistency_weight"] > 0
+        or any(c3.get(k) != c4.get(k) for k in (c3.keys() | c4.keys()) - allowed)
+    ):
+        raise ValueError("Invalid C3/C4 ablation")
+
+
 def candidates(stage, parent):
     if stage == "C1":
         return [
             dict(parent, noise_normalization="rules_v3", normalization_profile=p)
-            for p in ("full", "conservative", "extended", "robust_v2")
+            for p in ("full", "conservative", "extended", "robust_v3")
         ]
     if stage == "C2":
         return [
@@ -67,7 +102,10 @@ def candidates(stage, parent):
         ]
     if stage == "C3_noise":
         paired = dict(
-            parent, consistency_learning=True, guard_pairs=True, sentiment_loss="weighted_ce"
+            parent,
+            consistency_learning=True,
+            guard_pairs=True,
+            sentiment_loss="weighted_ce",
         )
         return [paired] + [
             dict(paired, noise_probability=1.0, noise_severity=s, noise_kinds=list(k))
@@ -104,7 +142,9 @@ def averages(rows):
 
 def eligible(row, reference):
     return all(
-        row[k] is not None and reference[k] is not None and row[k] <= reference[k] + 0.005
+        row[k] is not None
+        and reference[k] is not None
+        and row[k] <= reference[k] + 0.005
         for k in ("missing", "flip")
     )
 
@@ -122,7 +162,9 @@ def choose(options, reference, evaluate):
     confirmed = sorted(screening, key=rank, reverse=True)[:2]
     valid = [r for r in confirmed if eligible(r["metrics"], baseline)]
     winner = (
-        max(valid, key=lambda r: (r["metrics"]["score"], r["metrics"]["clean"])) if valid else None
+        max(valid, key=lambda r: (r["metrics"]["score"], r["metrics"]["clean"]))
+        if valid
+        else None
     )
     selected = winner["config"] if winner else options[0]
     return dict(
@@ -162,7 +204,10 @@ def rule_errors(data_dir, baseline, candidate, profile):
                 rules = sorted({e["rule_id"] for e in edits}) or ["unchanged"]
                 counts.update({r: len(errors) for r in rules})
                 examples.append(dict(index=i, aspects=errors, rules=rules))
-    save(candidate / "dev_rule_errors.json", dict(cooccurrences=counts, examples=examples))
+    save(
+        candidate / "dev_rule_errors.json",
+        dict(cooccurrences=counts, examples=examples),
+    )
 
 
 class Experiment:
@@ -187,6 +232,7 @@ class Experiment:
                 "linguistic_enhancement.py",
                 "vnscl_metrics.py",
                 "run_vnscl_c0_c4.py",
+                "run_vnscl_study.py",
                 "consistency_learning.py",
                 "TCVA_losses.py",
                 "robustness_benchmark.py",
@@ -200,6 +246,7 @@ class Experiment:
                 "phobert_common/preprocessing/normalization_v3.py",
                 "phobert_common/preprocessing/resources/rules_v3.json",
                 "phobert_common/preprocessing/restoration.py",
+                "phobert_common/preprocessing/restoration_v3.py",
                 "phobert_common/preprocessing/resources/restoration_v2.json",
             )
         ]
@@ -223,7 +270,12 @@ class Experiment:
         folder = self.root / f"{split}_benchmark"
         source = self.data / f"{split}.json"
         if not folder.exists():
-            build(source, folder, seed=1730 if split == "dev" else 1729, label_field="text_label")
+            build(
+                source,
+                folder,
+                seed=1730 if split == "dev" else 1729,
+                label_field="text_label",
+            )
         validate_suite(folder, source, split)
         fingerprint = self.root / f"{split}_benchmark.sha256"
         sha = file_hash(folder / "manifest.json")
@@ -234,11 +286,15 @@ class Experiment:
         return folder
 
     def execute(self, cfg, seed, run, split, suite):
-        effective = dict(self.common, **cfg, seed=seed, output_dir=str(run), score_suite=str(suite))
+        effective = dict(
+            self.common, **cfg, seed=seed, output_dir=str(run), score_suite=str(suite)
+        )
         if split == "dev":
             effective.update(do_train=True, dev_only=True)
         else:
-            effective.update(do_eval=True, selection_lock=str(self.root / "locked.json"))
+            effective.update(
+                do_eval=True, selection_lock=str(self.root / "locked.json")
+            )
         command = [sys.executable, str(ROOT / "run_text_only.py"), *flags(effective)]
         print(split, run, flush=True)
         subprocess.run(command, check=True)
@@ -251,7 +307,11 @@ class Experiment:
         parent = self.root / "runs" / key
         attempts = sorted(parent.glob("attempt-*"))
         run = attempts[-1] if attempts else None
-        if not run or not (run / "dev_suite.json").exists():
+        if (
+            not run
+            or not (run / "dev_suite.json").exists()
+            or not (run / f"seed_{seed}_text_only_model.pth").is_file()
+        ):
             run = parent / f"attempt-{len(attempts):04d}"
             run.mkdir(parents=True)
             self.execute(cfg, seed, run, "dev", self.root / "dev_benchmark")
@@ -270,7 +330,9 @@ class Experiment:
         ):
             raise ValueError("Unexpected dev run")
         if cfg["noise_normalization"] != "off" and not cfg["linguistic_features"]:
-            rule_errors(self.data, self.train(BASE)[0], run, cfg["normalization_profile"])
+            rule_errors(
+                self.data, self.train(BASE)[0], run, cfg["normalization_profile"]
+            )
         entry = (run, report["summary"])
         self.runs[key] = entry
         save(parent / "manifest.json", dict(config=saved, dev=entry[1]))
@@ -316,6 +378,19 @@ class Experiment:
             parent = result["selected"]
             if "_" not in stage:
                 chosen[stage] = parent
+        self.freeze(chosen)
+
+    def freeze(self, chosen):
+        path = self.root / "locked.json"
+        if path.exists():
+            previous = read_selection(path)
+            if (
+                previous["experiment"] != self.identity
+                or {k: v[0]["config"] for k, v in previous["models"].items()} != chosen
+            ):
+                raise ValueError("Different selection already locked")
+            return
+        self.suite("dev")
         runs = {}
         for model, cfg in chosen.items():
             run, _ = self.train(cfg)
@@ -343,7 +418,10 @@ class Experiment:
         for model, runs in lock["models"].items():
             for item in runs:
                 run, seed = Path(item["run"]), item["seed"]
-                if file_hash(run / f"seed_{seed}_text_only_model.pth") != item["checkpoint"]:
+                if (
+                    file_hash(run / f"seed_{seed}_text_only_model.pth")
+                    != item["checkpoint"]
+                ):
                     raise ValueError("Locked checkpoint changed")
                 report = run / "test_suite.json"
                 if not report.exists():
@@ -360,11 +438,13 @@ class Experiment:
 
 
 def summarize(root, rows, seeds):
+    models = {r["model"] for r in rows}
+    if models not in (set(ORDER), {"C3", "C4"}):
+        raise ValueError("Expected C0-C4 or the C3/C4 ablation")
     metrics = [k for k in rows[0] if k not in ("model", "seed")]
     summary = []
     previous = None
-    for i in range(5):
-        name = f"C{i}"
+    for name in sorted(models):
         group = [r for r in rows if r["model"] == name]
         if [r["seed"] for r in group] != list(seeds):
             raise ValueError("Missing or duplicate seed")
@@ -373,7 +453,9 @@ def summarize(root, rows, seeds):
         for k in metrics:
             row[k + "_mean"] = avg[k]
             row[k + "_std"] = (
-                stdev(r[k] for r in group) if len(group) > 1 and avg[k] is not None else None
+                stdev(r[k] for r in group)
+                if len(group) > 1 and avg[k] is not None
+                else None
             )
             row[k + "_delta"] = (
                 avg[k] - previous[k]
@@ -382,6 +464,10 @@ def summarize(root, rows, seeds):
             )
         summary.append(row)
         previous = avg
+    for filename, values in (("seeds.csv", rows), ("summary.csv", summary)):
+        write_csv(root / filename, values)
+    if "C0" not in models:
+        return
     c0, c4 = summary[0], summary[-1]
     checks = {
         "clean_above_c0": c4["clean_mean"] > c0["clean_mean"],
@@ -394,30 +480,44 @@ def summarize(root, rows, seeds):
             value <= base + 0.005 if base is not None and value is not None else None
         )
     save(root / "comparison.json", checks)
-    for filename, values in (("seeds.csv", rows), ("summary.csv", summary)):
-        with (root / filename).open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(values[0]))
-            writer.writeheader()
-            writer.writerows(values)
+
+
+def write_csv(path, values):
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(values[0]))
+        writer.writeheader()
+        writer.writerows(values)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("data_dir", "model", "vncorenlp", "output_root"):
         parser.add_argument("--" + key, required=True, type=Path)
-    parser.add_argument("--stage", choices=["smoke", "select", "test", "all"], default="all")
+    parser.add_argument(
+        "--stage", choices=["smoke", "select", "test", "all"], default="all"
+    )
     parser.add_argument("--seed", type=int, choices=SEEDS, required=True)
+    parser.add_argument("--fixed_config_from", type=Path, help="Source locked.json")
     args = parser.parse_args()
     exp = Experiment(args)
     from research_preflight import preflight
 
-    status = preflight(exp.data, None, args.model, args.vncorenlp, text_only=True, dev_only=True)
+    status = preflight(
+        exp.data, None, args.model, args.vncorenlp, text_only=True, dev_only=True
+    )
     save(exp.root / "preflight.json", status)
     if status["errors"]:
         parser.error(" | ".join(status["errors"]))
     if args.stage == "smoke":
         exp.smoke()
-    if args.stage == "select" or (args.stage == "all" and not (exp.root / "locked.json").exists()):
+    if args.fixed_config_from and args.stage != "smoke":
+        configs = fixed_configs(args.fixed_config_from, exp.identity["data"])
+        if args.stage == "test" and not (exp.root / "locked.json").exists():
+            parser.error("First run --stage select to train and lock this seed")
+        exp.freeze(configs)
+    elif args.stage == "select" or (
+        args.stage == "all" and not (exp.root / "locked.json").exists()
+    ):
         exp.select()
     if args.stage in ("test", "all"):
         exp.test()

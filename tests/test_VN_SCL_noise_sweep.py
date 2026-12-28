@@ -52,6 +52,17 @@ class SweepTests(unittest.TestCase):
                 )
             self.assertFalse(Path(args.output_root).exists())
 
+    def test_profile_is_opt_in(self):
+        args = self.args(Path("unused"))
+        default = sweep.plan(args)
+        self.assertFalse(any("--normalization_profile" in t["command"] for t in default))
+        args.normalization_profile = "full"
+        self.assertEqual(sweep.plan(args), default)
+        args.normalization_profile = "robust_v3"
+        for task in sweep.plan(args):
+            command = task["command"]
+            self.assertEqual(command[command.index("--normalization_profile") + 1], "robust_v3")
+
     def test_suite_reproducible_and_labels_unchanged(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

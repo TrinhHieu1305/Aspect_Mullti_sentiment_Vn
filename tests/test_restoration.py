@@ -79,6 +79,8 @@ class RobustProfile(unittest.TestCase):
             "the room is good",
         ):
             self.assertEqual(self.normalize(raw), raw)
+
+    def test_ambiguous_slang_is_unchanged(self):
         for raw in ("trong hem nhỏ", "bông hong đẹp", "khách sạn hong đẹp"):
             self.assertEqual(self.normalize(raw), raw)
 

@@ -2,6 +2,7 @@
 
 import csv
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,7 +12,7 @@ from PIL import Image
 import torch
 from torch.nn import functional as F
 
-from baseline_data import ASPECTS
+from baseline_data import ASPECTS, POLARITIES
 from consistency_learning import aspect_ce, clean_noisy_loss
 from phobert_common.config import digest, file_hash
 from research_protocol import VERSION
@@ -55,6 +56,8 @@ class BalancedTests(unittest.TestCase):
                 seed = int(cmd[cmd.index("--seed") + 1])
                 if "--output_root" in cmd:
                     dst = dst / f"seed-{seed}" / "vnscl"
+                    if (dst / "locked.json").is_file():
+                        return
                     dst.mkdir(parents=True)
                     exp = dict(seed=seed, metric=VERSION, data=dict(train=sha, dev=sha))
                     save(dst / "experiment.json", exp)
@@ -134,16 +137,28 @@ class BalancedTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         runner.main()
                 launch.assert_not_called()
-                for index, seed in enumerate((2, 0, 1)):
-                    with patch("sys.argv", argv + ["--seed", str(seed)]):
+                for index, seed in enumerate((3, 2, 0, 1)):
+                    with patch("sys.argv", argv + ["--stage", "all", "--seed", str(seed)]):
                         runner.main()
                     self.assertEqual(launch.call_count, 2 * (index + 1))
+                    self.assertEqual(
+                        [Path(c.args[0][1]).name for c in launch.call_args_list[-2:]],
+                        ["run_vnscl_c0_c4.py", "run_TCVA.py"],
+                    )
                     for call in launch.call_args_list[-2:]:
                         cmd = call.args[0]
                         self.assertEqual(cmd[cmd.index("--seed") + 1], str(seed))
                     run = out / f"seed-{seed}"
                     with (run / "TCVA_full" / "clean_metrics.csv").open() as stream:
-                        row = next(csv.DictReader(stream))
+                        metrics = list(csv.DictReader(stream))
+                    self.assertEqual(len(metrics), 35)
+                    self.assertEqual(
+                        {(r["aspect"], r["sentiment"]) for r in metrics},
+                        {(a, s) for a in [*ASPECTS, "all"] for s in [*POLARITIES, "all"]},
+                    )
+                    with (run / "vnscl" / "clean_metrics.csv").open() as stream:
+                        self.assertEqual(len(list(csv.DictReader(stream))), 175)
+                    row = metrics[0]
                     self.assertEqual(row["f1_std"], "")
                     self.assertAlmostEqual(float(row[f"f1_seed_{seed}"]), 0.1 * seed)
                     if index == 0:
@@ -152,11 +167,16 @@ class BalancedTests(unittest.TestCase):
                             with self.assertRaises(FileNotFoundError):
                                 runner.main()
                         self.assertFalse((out / "summary").exists())
-                with patch("sys.argv", argv + ["--stage", "tcva", "--seed", "2"]):
+                # Rerunning both stages rechecks VN_SCL and reuses the completed TCVA.
+                with patch("sys.argv", argv + ["--seed", "3"]):
+                    runner.main()
+                self.assertEqual(launch.call_count, 9)
+                self.assertTrue(launch.call_args.args[0][1].endswith("run_vnscl_c0_c4.py"))
+                with patch("sys.argv", argv + ["--stage", "tcva", "--seed", "3"]):
                     runner.main()
                 argv.extend(["--stage", "summarize"])
                 runner.main()
-                self.assertEqual(launch.call_count, 6)
+                self.assertEqual(launch.call_count, 9)
                 with self.assertRaises(ValueError):
                     runner.validate_selection(out / "seed-0", root, 1)
             out = out / "summary"
@@ -171,6 +191,62 @@ class BalancedTests(unittest.TestCase):
                 self.assertEqual({r["label_field"] for r in rows}, {label})
             self.assertAlmostEqual(float(rows[0]["f1_mean"]), 0.1)
             self.assertAlmostEqual(float(rows[0]["f1_std"]), 0.1)
+
+    def test_seed_3_stops_on_failure_and_preserves_incomplete_tcva(self):
+        import run_balanced_research as runner
+
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            root = data / "seed-3"
+            text = root / "vnscl"
+            text.mkdir(parents=True)
+            for split in ("train", "dev", "test"):
+                save(data / f"{split}.json", [])
+            sha = file_hash(data / "train.json")
+            checkpoint = text / "seed_3_text_only_model.pth"
+            checkpoint.write_bytes(b"selected C4")
+            item = dict(seed=3, run=str(text), checkpoint=file_hash(checkpoint))
+            exp = dict(seed=3, metric=VERSION, data=dict(train=sha, dev=sha))
+            lock = dict(experiment=exp, models=dict(C4=[item]))
+            save(text / "locked.json", dict(lock=lock, sha256=digest(lock)))
+            argv = ["run_balanced_research.py", "--seed", "3"]
+            for flag in ("data_dir", "image_dir", "model", "vncorenlp", "output_root"):
+                argv.extend(["--" + flag, folder])
+            with (
+                patch("sys.argv", argv),
+                patch.object(
+                    runner.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "vnscl")
+                ) as launch,
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    runner.main()
+                launch.assert_called_once()
+
+            with (
+                patch("sys.argv", argv + ["--stage", "tcva"]),
+                patch.object(runner.subprocess, "run") as launch,
+                patch.object(runner, "preflight") as preflight,
+            ):
+                checkpoint.unlink()
+                with self.assertRaisesRegex(ValueError, "Missing or changed C4"):
+                    runner.main()
+                checkpoint.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "Missing or changed C4"):
+                    runner.main()
+                checkpoint.write_bytes(b"selected C4")
+                run = root / "TCVA_full"
+                run.mkdir()
+                partial = run / "train.log"
+                partial.write_text("unfinished")
+                with (
+                    patch.object(runner, "text_results", return_value=({}, [])),
+                    patch.object(runner, "write_metrics"),
+                    self.assertRaisesRegex(FileExistsError, "Incomplete TCVA_full"),
+                ):
+                    runner.main()
+                self.assertEqual(partial.read_text(), "unfinished")
+                launch.assert_not_called()
+                preflight.assert_not_called()
 
     def test_weight_table_and_microbatch_gradients(self):
         counts = {a: {0: 12 - i, 1: 1 + i, 2: 2, 3: 5} for i, a in enumerate(ASPECTS)}
@@ -223,7 +299,7 @@ class BalancedTests(unittest.TestCase):
         self.assertEqual(BASE["sentiment_loss"], "ce")
 
     def test_locked_transfer_train_and_reload(self):
-        for seed in (0, 1, 2):
+        for seed in (0, 1, 2, 3):
             with self.subTest(seed=seed):
                 self._train_and_reload(seed)
 
@@ -368,7 +444,7 @@ class BalancedTests(unittest.TestCase):
                 expected_seed=seed,
             )
             for invalid in [
-                dict(expected_seed=(seed + 1) % 3),
+                dict(expected_seed=(seed + 1) % 4),
                 dict(c4_lock=None),
                 dict(expected_data_fingerprints=dict(fingerprints, dev="wrong")),
             ]:

@@ -12,8 +12,12 @@ from baseline_data import ASPECTS, POLARITIES
 from phobert_common.config import file_hash
 from research_preflight import preflight
 from research_protocol import VERSION
-from run_vnscl_c0_c4 import ROOT, SEEDS, summarize
+from run_vnscl_c0_c4 import ROOT, summarize
 from vnscl_metrics import locked_c4, read, read_selection, save
+
+# The balanced summary and paper comparisons still use the original three seeds.
+SEEDS = (0, 1, 2)
+TRAIN_SEEDS = (*SEEDS, 3)
 
 
 def tcva_command(args, seed):
@@ -212,16 +216,16 @@ def main():
     for key in ("data_dir", "image_dir", "model", "vncorenlp", "output_root"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--stage", choices=("all", "vnscl", "tcva", "summarize"), default="all")
-    parser.add_argument("--seed", type=int, choices=SEEDS)
+    parser.add_argument("--seed", type=int, choices=TRAIN_SEEDS)
     args = parser.parse_args()
     args.output_root = args.output_root.resolve()
     if args.stage == "summarize":
         if args.seed is not None:
-            parser.error("summarize reads all three seeds, omit --seed")
+            parser.error("summarize reads seeds 0, 1 and 2, omit --seed")
         aggregate(args)
         return
     if args.seed is None:
-        parser.error("--seed is required for training (0, 1 or 2)")
+        parser.error("--seed is required for training (0, 1, 2 or 3)")
     seed = args.seed
     root = args.output_root / f"seed-{seed}"
     text = root / "vnscl"
@@ -246,7 +250,12 @@ def main():
     if args.stage == "vnscl":
         return
     run = root / "TCVA_full"
-    if not (run / "evaluation-full-none.json").exists():
+    if not (run / "evaluation-full-none.json").is_file():
+        if run.is_dir() and any(run.iterdir()):
+            raise FileExistsError(
+                f"Incomplete TCVA_full run at {run}: missing evaluation-full-none.json. "
+                "Preserve this directory under another name before retrying."
+            )
         checks = preflight(
             args.data_dir, args.image_dir, args.model, args.vncorenlp, label_field="text_img_label"
         )
